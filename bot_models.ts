@@ -35,13 +35,17 @@ export async function configureBotModels(env = process.env, fetcher = fetch) {
   const models = createModels();
 
   if (providerId === "openai") {
-    if (!env.OPENAI_API_KEY?.trim()) throw new Error("请设置 OPENAI_API_KEY");
+    const apiKey = env.OPENAI_API_KEY?.trim();
+    if (!apiKey) throw new Error("请设置 OPENAI_API_KEY");
     const provider = openaiProvider();
     const modelId = modelOverride || "gpt-5-mini";
     if (!provider.getModels().some((model) => model.id === modelId)) {
       throw new Error(`此版本的 pi-ai 不识别 OpenAI 模型 ${modelId}`);
     }
-    models.setProvider(provider);
+    models.setProvider({
+      ...provider,
+      auth: { ...provider.auth, apiKey: { name: "OpenAI API key", resolve: async () => ({ auth: { apiKey } }) } },
+    });
     return { models, model: { provider: provider.id, modelId } };
   }
 

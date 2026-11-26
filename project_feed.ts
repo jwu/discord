@@ -8,7 +8,6 @@ type FeedOptions = {
   statePath: string;
   channelId: string;
   repos: readonly string[];
-  collect: (signal: AbortSignal) => Promise<ProjectSnapshot>;
   summarize: (request: SummarizeRequest) => Promise<string | null>;
   publish: (message: { content: string; nonce: string }) => Promise<unknown>;
   onError: (repo: string, reason: string) => void;
@@ -30,7 +29,8 @@ function shouldAnnounce(event: ProjectEvent) {
   }
 }
 
-export function openProjectFeed({ statePath, channelId, repos, collect, summarize, publish, onError }: FeedOptions) {
+export function openProjectFeed({ statePath, channelId, repos, summarize, publish, onError }: FeedOptions) {
+  const subscribedRepos = new Set(repos);
   const db = new DatabaseSync(statePath);
   db.exec(`
     CREATE TABLE IF NOT EXISTS repositories (name TEXT PRIMARY KEY);
@@ -77,10 +77,10 @@ export function openProjectFeed({ statePath, channelId, repos, collect, summariz
   }
 
   return {
-    async tick(signal: AbortSignal) {
-      const snapshot = await collect(signal);
+    async tick(snapshot: ProjectSnapshot, signal: AbortSignal) {
       signal.throwIfAborted();
       for (const activity of snapshot.repositories) {
+        if (!subscribedRepos.has(activity.repo)) continue;
         if ("unavailable" in activity) onError(activity.repo, activity.unavailable);
         else ingest(activity.repo, activity.events);
       }
@@ -88,7 +88,7 @@ export function openProjectFeed({ statePath, channelId, repos, collect, summariz
       const pending = listPending.all(channelId) as PendingAnnouncement[];
       for (const row of pending) {
         signal.throwIfAborted();
-        if (!repos.includes(row.repo) || blockedRepos.has(row.repo)) continue;
+        if (!subscribedRepos.has(row.repo) || blockedRepos.has(row.repo)) continue;
         try {
           let content = row.content;
           if (!content) {

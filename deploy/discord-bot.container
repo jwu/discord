@@ -14,11 +14,8 @@ DropCapability=all
 PodmanArgs=--init --pids-limit=128 --memory=512m
 Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m
 Volume=%t/discord-bot-egress:/egress:ro
-Volume=%h/.config/discord-bot/bot.env:/run/discord-bot/bot.env:ro
+Volume=%h/.config/discord-bot/settings.json:/run/discord-bot/settings.json:ro
 Volume=%h/.local/share/discord-bot:/state:rw
-Environment=STATE_PATH=/state/github-discord.sqlite3
-Environment=DISCORD_ASK_STATE_PATH=/state/discord-ask.sqlite3
-Environment=MAGPIE_BASE_URL=http://127.0.0.1:3425/v1
 
 [Service]
 Restart=on-failure

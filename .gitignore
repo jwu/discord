@@ -1,5 +1,10 @@
 __pycache__/
 node_modules/
 .env
+.env.test
+/channels.test.json
+/channels.production.json
+settings.json
+settings.test.json
 *.sqlite3
 *.sqlite3-*
