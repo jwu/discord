@@ -1,8 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
-import { createModels } from "@earendil-works/pi-ai/models";
 import { ConversationBusy } from "@earendil-works/pi-durable";
 import { Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction } from "discord.js";
+import { configureBotModels } from "./bot_models.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { openProjectFeed } from "./project_feed.ts";
 
@@ -31,23 +30,15 @@ async function main() {
   if (!repos.every((repo) => /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(repo) && !/\/\.{1,2}$/.test(repo))) {
     throw new Error("GITHUB_REPOS 必须是逗号分隔的 owner/repo 列表");
   }
-  required("OPENAI_API_KEY");
   const interval = Number(process.env.POLL_INTERVAL_SECONDS || "300");
   if (!Number.isInteger(interval) || interval < 60 || interval > 2_147_483) {
     throw new Error("POLL_INTERVAL_SECONDS 必须是 60 到 2147483 之间的整数");
   }
   const githubToken = process.env.GITHUB_TOKEN?.trim();
-  const provider = openaiProvider();
-  const modelId = process.env.DISCORD_ASK_MODEL?.trim() || "gpt-5-mini";
-  const availableModels = await provider.getAllModels?.();
-  if (!availableModels?.some((model) => model.id === modelId)) {
-    throw new Error(`此版本的 pi-ai 不识别 OpenAI 模型 ${modelId}`);
-  }
-  const models = createModels();
-  models.setProvider(provider);
+  const { models, model } = await configureBotModels();
   const agent = await openProjectAgent({
     models,
-    model: { provider: "openai", modelId },
+    model,
     statePath: process.env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3",
   });
   const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });

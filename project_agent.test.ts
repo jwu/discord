@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
+import { configureBotModels } from "./bot_models.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectSnapshot } from "./project_agent.ts";
 import { openProjectFeed } from "./project_feed.ts";
 
@@ -26,6 +27,37 @@ async function withAgent(statePath: string, responses: FauxResponseStep[], run: 
     await agent.close();
   }
 }
+
+test("Magpie uses its local chat endpoint and verifies the requested model without an OpenAI key", async () => {
+  const env = { DISCORD_MODEL_PROVIDER: "magpie" };
+  const fakeFetch: typeof fetch = async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:3425/v1/models");
+    assert.equal(new Headers(options?.headers).get("Authorization"), "Bearer magpie");
+    return Response.json({ data: [{
+      id: "group/workhorse",
+      context_window: 64_000,
+      max_output_tokens: 8_000,
+      reasoning: true,
+    }] });
+  };
+  const { models, model } = await configureBotModels(env, fakeFetch);
+  assert.deepEqual(model, { provider: "magpie", modelId: "group/workhorse" });
+  const configuredModel = models.getModel(model.provider, model.modelId);
+  assert.equal(configuredModel?.api, "openai-completions");
+  assert.equal(configuredModel?.contextWindow, 64_000);
+  assert.equal(configuredModel?.maxTokens, 8_000);
+  await assert.rejects(
+    configureBotModels({ ...env, DISCORD_ASK_MODEL: "unknown-model" }, fakeFetch),
+    /Magpie 没有提供模型 unknown-model/,
+  );
+  const hiddenLuna = await configureBotModels({
+    ...env,
+    DISCORD_ASK_MODEL: "codex/gpt-6-luna",
+    MAGPIE_ALLOW_UNLISTED_MODEL: "true",
+  }, fakeFetch);
+  assert.deepEqual(hiddenLuna.model, { provider: "magpie", modelId: "codex/gpt-6-luna" });
+  assert.equal(hiddenLuna.models.getModel("magpie", "codex/gpt-6-luna")?.api, "openai-completions");
+});
 
 test("conversations survive restart, deduplicate requests, and keep users separate", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-ask-"));
