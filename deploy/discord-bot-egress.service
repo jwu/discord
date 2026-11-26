@@ -1,0 +1,13 @@
+[Unit]
+Description=Restricted outbound sockets for the Discord Bot
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node %h/.local/lib/discord-bot/egress-relay.mjs
+RuntimeDirectory=discord-bot-egress
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=3s

@@ -1,0 +1,12 @@
+*
+!Containerfile
+!package.json
+!package-lock.json
+!bot_models.ts
+!discord_bot.ts
+!project_agent.ts
+!project_feed.ts
+!deploy/
+deploy/*
+!deploy/container-entrypoint.sh
+!deploy/container-proxy.conf

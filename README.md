@@ -45,4 +45,4 @@ npm start
 
 ## 部署
 
-正式部署时，参阅 [Discord 服务与 Agent 部署安全](docs/deployment-security.md)。
+Rootless Podman 部署步骤见 [Discord Bot 容器部署](docs/container-deployment.md)。网络与权限边界见 [Discord 服务与 Agent 部署安全](docs/deployment-security.md)。

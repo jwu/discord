@@ -1,6 +1,6 @@
 # Discord 服务与 Agent 部署安全
 
-当前目录用于开发。本文记录正式部署前需要讨论和验证的事项。运行环境、网络策略和凭据配置留到部署阶段确定。
+本文记录开发主机的已知边界和容器部署的验收条件。安装与运行步骤见 [Discord Bot 容器部署](container-deployment.md)。
 
 ## 现有服务和开发环境
 
@@ -8,15 +8,14 @@
 - 开发机当前能连接局域网内多台设备的 SSH 端口，并运行着 Tailscale。此前三次 SSH 登录尝试均在主机密钥校验阶段终止，尚未进入账号认证。SSH 登录失败不能证明网络已隔离。
 - 开发会话以 `jwu` 运行，能读取其 `~/.ssh` 目录，且账号属于 `docker` 和 `wheel` 组。现场检查发现宿主机的 `22`、`7890`、`9090` 在通配地址监听。实际可达范围尚未验证，部署时以目标主机的监听地址和防火墙规则为准。
 
-## 部署时评估的方案
+## 容器部署边界
 
-- **Bot 和 Agent 分开运行。** Bot 持有 Discord Token，按服务器、频道和用户或角色限制谁能触发 Agent。Agent 用独立低权限身份运行，只能访问专用工作目录和任务所需的资源。避免继承个人目录、SSH 凭据或 agent socket、Docker socket 等宿主机资源。
-- **根据 Agent 能力选隔离环境。** 播报脚本和只调用固定工具的 Agent 可考虑使用 rootless 容器。如果外部请求能触发 Shell 或任意代码执行，优先评估把 Agent 放在独立虚拟机里。Bot 可以继续运行在容器中。
-- **独立配置网络出口。** 默认容器网络通常仍可访问宿主机和局域网。用独立网络和由运行环境强制执行的出站策略，默认拒绝，只放行各进程所需的 Discord、模型 API 或 GitHub 等服务。把局域网、Tailscale、宿主机服务和宿主机代理纳入限制，并覆盖 IPv4 和 IPv6。
+- **单进程运行 Bot 和 Pi Durable。** 服务由同一个 Node.js 进程持有 Discord Token 和模型调用能力。Agent 只能生成文本，应用未给模型注册 Shell、文件或网络工具。GitHub 和 Discord 的操作由 Bot 代码按固定流程执行。
+- **只挂载必要资源。** rootless 容器挂载专用配置和 SQLite 状态目录，以及两个受限通信 socket。个人目录、SSH agent、Docker socket 和 Podman socket 都不挂载。若未来接入能执行外部用户代码的 Agent，重新评估进程拆分和独立虚拟机。
+- **由宿主机限制连接。** 容器的 `Network=none` 仅保留回环接口。主机出口只接受 Discord REST、Discord Gateway 和 GitHub API 的 HTTPS 隧道。Magpie socket 只转发查询模型和生成回答的接口。
 
 ## 上线前验证
 
-- 从实际部署的 Bot 和 Agent 环境测试各自所需的 API。若采用 Gateway，确认 Bot 能收发消息，无需新增公网入站端口。
-- 从 Agent 环境验证宿主机服务、宿主机代理、局域网和 Tailscale 均不可达。验证范围应涵盖 IPv4 和 IPv6，并与部署时的网络配置一致。
-- 验证 Agent 无法读取个人文件、SSH 凭据或 Discord Token，也无法使用宿主机的 Docker 和 SSH agent socket。
-- 使用允许和未授权的 Discord 用户、频道或服务器分别发起请求，确认只有允许的来源能触发 Agent。
+- 从容器测试 Discord REST、Gateway WebSocket、GitHub Events 和 Magpie 问答。服务只需要出站连接。
+- 检查容器网络接口与挂载，并验证出口拒绝宿主机、局域网、Tailscale、其他网站和 Magpie 管理接口。
+- 使用配置频道和其他频道验证 `/ask` 的适用范围。若要限定频道内的用户或角色，在 Discord 配置应用命令权限。

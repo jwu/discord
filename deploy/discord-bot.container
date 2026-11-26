@@ -1,0 +1,29 @@
+[Unit]
+Description=Discord project Bot with Pi Durable
+Requires=discord-bot-egress.service
+After=discord-bot-egress.service
+
+[Container]
+Image=localhost/discord-project-bot:local
+ContainerName=discord-project-bot
+Network=none
+UserNS=keep-id
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+PodmanArgs=--init --pids-limit=128 --memory=512m
+Tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m
+Volume=%t/discord-bot-egress:/egress:ro
+Volume=%h/.config/discord-bot/bot.env:/run/discord-bot/bot.env:ro
+Volume=%h/.local/share/discord-bot:/state:rw
+Environment=STATE_PATH=/state/github-discord.sqlite3
+Environment=DISCORD_ASK_STATE_PATH=/state/discord-ask.sqlite3
+Environment=MAGPIE_BASE_URL=http://127.0.0.1:3425/v1
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=120s
+
+[Install]
+WantedBy=default.target
