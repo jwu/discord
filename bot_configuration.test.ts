@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, syml
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { configureBotModels } from "./bot_models.ts";
 import { BOT_READY_MARKER } from "./bot_ready.ts";
 import { checkSettings } from "./check_settings.ts";
@@ -122,7 +122,12 @@ test("ask-only startup validates Discord channels, prints one ready marker and o
         channels: { fetch: async (id) => {
           requested.push(id);
           if (id === ids[1] && invalid === "wrong-guild") return { isSendable: () => true, isDMBased: () => false, guildId: "other" };
-          return { isSendable: () => id !== ids[1] || invalid !== "unsendable", isDMBased: () => false, guildId };
+          return {
+            isSendable: () => id !== ids[1] || invalid !== "unsendable",
+            isDMBased: () => false,
+            isThread: () => id === ids[1] && invalid === "thread",
+            guildId,
+          };
         } },
         guilds: { fetch: async () => ({ commands: { fetch: async () => new Map() } }) },
       });
@@ -130,19 +135,23 @@ test("ask-only startup validates Discord channels, prints one ready marker and o
       if (!invalid) setImmediate(() => process.emit("SIGTERM"));
     };
   `);
-  const entry = new URL("./discord_bot.ts", import.meta.url);
-  const run = (invalid?: string) => spawnSync(process.execPath, ["--import", preload, entry.pathname, path, ...(invalid ? [invalid] : [])], {
+  const entry = fileURLToPath(new URL("./discord_bot.ts", import.meta.url));
+  const run = (invalid?: string) => spawnSync(process.execPath, ["--import", preload, entry, path, ...(invalid ? [invalid] : [])], {
     cwd: directory, encoding: "utf8", timeout: 10_000,
   });
   const valid = run();
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(valid.stdout.split("\n").filter((line) => line === BOT_READY_MARKER).length, 1);
   assert.deepEqual(readdirSync(directory).sort(), ["ask.messages.sqlite3", "fake-config", "mock-discord.mjs"]);
-  for (const invalid of ["wrong-guild", "unsendable"]) {
+  for (const [invalid, error] of [
+    ["wrong-guild", /无法发送消息，或不属于指定服务器/],
+    ["unsendable", /无法发送消息，或不属于指定服务器/],
+    ["thread", /DISCORD_ASK_CHANNELS 中的频道 .* 是线程，请配置其父频道/],
+  ] as const) {
     const rejected = run(invalid);
     assert.equal(rejected.status, 1, rejected.stderr);
     assert.doesNotMatch(rejected.stdout, new RegExp(BOT_READY_MARKER));
-    assert.match(rejected.stderr, /无法发送消息，或不属于指定服务器/);
+    assert.match(rejected.stderr, error);
   }
 });
 

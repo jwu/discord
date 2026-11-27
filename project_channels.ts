@@ -138,7 +138,11 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown, 
     if (!channelRepos || typeof channelRepos !== "object" || Array.isArray(channelRepos)) {
       throw new Error(`${setting} 必须提供以频道 ID 为键的 JSON 对象`);
     }
-    for (const [id, subscription] of Object.entries(channelRepos)) {
+    const entries = Object.entries(channelRepos);
+    if (!entries.length && !askChannels.size) {
+      throw new Error(`${setting} 必须提供以频道 ID 为键的非空 JSON 对象`);
+    }
+    for (const [id, subscription] of entries) {
       const channelStatePath = id === legacyChannel || statePath === ":memory:" ? statePath
         : join(stateFile.dir, `${stateFile.name}.${id}${stateFile.ext || ".sqlite3"}`);
       addChannel(id, subscription, channelStatePath, setting);

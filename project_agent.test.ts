@@ -2002,6 +2002,12 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
   assert.equal(subscriptions.get(legacy)?.feedStatePath, "/state/feed.sqlite3");
   assert.equal(subscriptions.get(extra)?.feedStatePath, `/state/feed.${extra}.sqlite3`);
   assert.deepEqual(subscriptions.get(extra)?.repos, ["owner/extra", "owner/shared"]);
+  assert.deepEqual([...projectChannels(env).subscriptions.keys()], [legacy]);
+  assert.throws(() => projectChannels({ ...env, DISCORD_CHANNEL_REPOS: "{}" }), /非空 JSON 对象/);
+  assert.throws(() => projectChannels({ ...env, DISCORD_CHANNEL_REPOS: "{}" }, undefined, []), /非空 JSON 对象/);
+  const withAskChannel = projectChannels({ ...env, DISCORD_CHANNEL_REPOS: "{}" }, undefined, [extra]);
+  assert.deepEqual([...withAskChannel.subscriptions.keys()], [legacy]);
+  assert.deepEqual([...withAskChannel.askChannels], [extra]);
   const reordered = projectChannels({
     ...env,
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [extra]: ["owner/shared", "owner/extra"] }),

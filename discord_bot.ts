@@ -82,6 +82,9 @@ async function main() {
         if (!channel?.isSendable() || channel.isDMBased() || channel.guildId !== guildId) {
           throw new Error(`频道 ${channelId} 无法发送消息，或不属于指定服务器`);
         }
+        if (askChannels.has(channelId) && channel.isThread()) {
+          throw new Error(`DISCORD_ASK_CHANNELS 中的频道 ${channelId} 是线程，请配置其父频道`);
+        }
         const subscription = subscriptions.get(channelId);
         return subscription ? { channel, subscription } : undefined;
       }));
