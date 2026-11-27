@@ -9,6 +9,7 @@ checkout=$2
 tag=$3
 bot=discord-bot.service
 egress=discord-bot-egress.service
+bot_container=discord-project-bot
 image=localhost/discord-project-bot
 state_dir=$HOME/.local/share/discord-bot
 releases=$HOME/.local/share/discord-bot-releases
@@ -82,6 +83,7 @@ preflight() {
     fi
   done
   check_state
+  read_live_image
   [[ -d "$checkout" && $(git -C "$checkout" rev-parse --show-toplevel) == "$(cd "$checkout" && pwd -P)" ]] ||
     fail '目标路径必须是 Git checkout 的根目录'
   if [[ "$mode" != rollback ]]; then
@@ -157,12 +159,32 @@ local_image_id() {
   esac
 }
 
+container_image_id() {
+  local status=0
+  podman container exists "$bot_container" || status=$?
+  case "$status" in
+    0) podman container inspect --format '{{.Image}}' "$bot_container" ;;
+    1) ;;
+    *) return "$status" ;;
+  esac
+}
+
+read_live_image() {
+  local tagged_id container_id
+  tagged_id=$(local_image_id) || fail '无法读取 :local 的镜像 ID'
+  container_id=$(container_image_id) || fail '无法读取现有 Bot 容器的镜像 ID'
+  if [[ -n "$container_id" && -n "$tagged_id" && "${container_id#sha256:}" != "${tagged_id#sha256:}" ]]; then
+    fail "检测到镜像漂移：现有 Bot 容器使用 ${container_id}，:local 指向 ${tagged_id}。请核对并修正 :local 后重试。"
+  fi
+  live_id=${container_id:-$tagged_id}
+}
+
 capture_live() {
-  local live_tag index
-  live_id=$(local_image_id)
+  local live_tag index recorded_id=
+  if [[ "$current_name" != - ]]; then recorded_id=$(< "$releases/$current_name/image-id"); fi
   if [[ -z "$live_id" ]]; then
     live_tag=uninstalled
-  elif [[ "$current_name" != - && $(< "$releases/$current_name/image-id") == "$live_id" ]]; then
+  elif [[ "${recorded_id#sha256:}" == "${live_id#sha256:}" ]]; then
     live_tag=$(< "$releases/$current_name/tag")
   else
     live_tag=$(podman image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$live_id" |
@@ -246,7 +268,7 @@ healthy_start() {
   invocation=$(systemctl --user show --property=InvocationID --value "$bot")
   [[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] ||
     fail '无法取得本次 Bot 启动的 systemd ID'
-  container=$(podman inspect --type container --format '{{.Id}}' discord-project-bot)
+  container=$(podman inspect --type container --format '{{.Id}}' "$bot_container")
   [[ "$container" =~ ^[0-9a-f]{64}$ ]] || fail '无法取得本次启动的 Bot 容器 ID'
   for ((check = 0; check <= 60; check++)); do
     current=$(systemctl --user show --property=InvocationID --value "$bot")
@@ -270,13 +292,13 @@ recover() {
     if "$egress_changed"; then stop_unit "$egress"; fi
     restore_state "$before"
     apply_files "$before"
-    if [[ -n "$live_id" ]]; then
-      podman tag "$live_id" "$image:local"
-    else
-      local failed_id
-      failed_id=$(local_image_id)
-      if [[ -n "$failed_id" ]]; then podman untag "$failed_id" "$image:local"; fi
-    fi
+  fi
+  if [[ -n "$live_id" ]]; then
+    podman tag "$live_id" "$image:local"
+  elif "$installing"; then
+    local failed_id
+    failed_id=$(local_image_id)
+    if [[ -n "$failed_id" ]]; then podman untag "$failed_id" "$image:local"; fi
   fi
   if "$was_egress_active" && ! systemctl --user is-active --quiet "$egress"; then
     reset_start_limit "$egress"
@@ -284,9 +306,9 @@ recover() {
   fi
   if "$was_bot_active"; then
     healthy_start
-    printf '已恢复原部署并通过健康检查。\n'
+    printf '已恢复原部署并通过健康检查。\n' || true
   else
-    printf '已恢复切换前的文件、镜像和状态。原 Bot 未运行，服务保持停止。\n'
+    printf '已恢复切换前的文件、镜像和状态。原 Bot 未运行，服务保持停止。\n' || true
   fi
 }
 
@@ -297,10 +319,18 @@ cleanup() {
   set +e
   if "$switching" && ! grep -Fx "current ${candidate##*/}" "$releases/active" >/dev/null 2>&1; then
     printf '切换或健康检查失败，开始恢复原部署。\n' >&2
-    # Keep recovery independent of the SSH stdout/stderr pipes.
-    (set -e; recover) > "$before/recovery.log" 2>&1
-    recovery_status=$?
-    cat "$before/recovery.log"
+    local recovery_log=$before/recovery.log
+    # Open the log separately so an open failure cannot skip recovery.
+    if [[ ! -L "$recovery_log" && ( ! -e "$recovery_log" || -f "$recovery_log" ) ]] && { exec 7> "$recovery_log"; } 2>/dev/null; then
+      (set -e; recover) >&7 2>&1
+      recovery_status=$?
+      exec 7>&-
+      cat "$recovery_log"
+    else
+      printf '无法写入恢复日志，继续回滚。\n' >&2
+      (exec 1>&2 || true; set -e; recover)
+      recovery_status=$?
+    fi
     if ((recovery_status == 0)); then
       status=2
     else
@@ -343,6 +373,8 @@ else
   fi
 fi
 
+# Recheck under the lock before capturing the live release.
+read_live_image
 candidate=$(new_record "$tag")
 if [[ "$mode" == rollback ]]; then
   for file in "${record_files[@]}"; do install -m 0600 -- "$target/$file" "$candidate/$file"; done

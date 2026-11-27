@@ -126,6 +126,7 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
     mark(bot, "active");
     mark(egress, "active");
     mark("local-id", oldId);
+    mark("container-image", oldId);
   }
   const run = (mode = "deploy", settings = validSettings) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done, fail) => {
     const child = spawn("/bin/bash", [script, mode, checkout, mode === "rollback" ? "" : "v1.2.3"], {
@@ -230,6 +231,48 @@ test("failed health restores settings, units, relay, image, and database sidecar
   assert.equal(existsSync(join(env.releases, "active")), false);
   for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
   env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
+});
+
+test("automatic rollback still runs when the recovery log path is a directory", async (context) => {
+  const env = fixture(context);
+  env.mark("unhealthy", candidateId);
+  env.mark("block-recovery-log", "yes");
+  const result = await env.run();
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /无法写入恢复日志/);
+  assert.equal(env.read("local-id"), oldId);
+  assert.equal(env.read("container-image"), oldId);
+  assert.equal(env.read(bot), "active");
+  assert.equal(env.read(egress), "active");
+  for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
+  env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
+});
+
+test("automatic rollback pins and restores the running image when :local has been removed", async (context) => {
+  const env = fixture(context);
+  env.unmark("local-id");
+  env.mark("unhealthy", candidateId);
+  const result = await env.run();
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  const record = env.read("pinned-images").split("\n").find((line) => line.startsWith(`${oldId} `))?.split(" ")[1];
+  assert.ok(record);
+  assert.equal(readFileSync(join(env.releases, record, "image-id"), "utf8").trim(), oldId);
+  assert.equal(env.read("local-id"), oldId);
+  assert.equal(env.read("container-image"), oldId);
+  assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+});
+
+test("preflight rejects drift between :local and the existing container before any changes", async (context) => {
+  const env = fixture(context);
+  env.mark("local-id", "3".repeat(64));
+  const result = await env.run();
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /镜像漂移.*:local/);
+  assert.equal(env.read("container-image"), oldId);
+  assert.equal(env.read("local-id"), "3".repeat(64));
+  assert.equal(env.read("transitions"), "");
+  assert.equal(existsSync(env.releases), false);
+  assert.doesNotMatch(env.read("commands"), /podman build|podman tag/);
 });
 
 test("failure partway through installation restores the live files before starting the Bot", async (context) => {

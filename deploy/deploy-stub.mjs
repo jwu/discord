@@ -7,7 +7,9 @@ const [, , command, ...args] = process.argv;
 const root = process.env.STUB_ROOT;
 const repo = process.env.STUB_REPO;
 const state = join(process.env.HOME, ".local/share/discord-bot");
+const releases = join(process.env.HOME, ".local/share/discord-bot-releases");
 const image = "localhost/discord-project-bot:local";
+const recordPrefix = "localhost/discord-project-bot:record-";
 const bot = "discord-bot.service";
 const oldId = "1".repeat(64);
 const candidateId = "2".repeat(64);
@@ -96,8 +98,22 @@ switch (command) {
         else output("localhost/discord-project-bot:v1.0.0");
         break;
       }
-      case "tag": if (args[2] === image) write("local-id", args[1]); break;
+      case "tag": {
+        if (args[2] === image) write("local-id", args[1]);
+        if (args[2].startsWith(recordPrefix)) {
+          const name = args[2].slice(recordPrefix.length);
+          appendFileSync(join(root, "pinned-images"), `${args[1]} ${name}\n`);
+          if (args[1] === oldId && read("block-recovery-log")) mkdirSync(join(releases, name, "recovery.log"));
+        }
+        break;
+      }
       case "untag": if (args[2] === image) remove("local-id"); break;
+      case "container": {
+        const id = read("container-image");
+        if (!id) process.exitCode = 1;
+        else if (args[1] === "inspect" && args.includes("{{.Image}}")) output(id);
+        break;
+      }
       case "inspect": output(read("invocation").padStart(64, "0")); break;
       case "logs": {
         if (args[1] !== read("invocation").padStart(64, "0")) process.exit(1);
@@ -126,14 +142,17 @@ switch (command) {
     } else if (action === "stop") {
       appendFileSync(join(root, "transitions"), `stop ${unit}\n`);
       remove(unit);
+      if (unit === bot) remove("container-image");
     } else if (action === "daemon-reload") {
       appendFileSync(join(root, "transitions"), "daemon-reload\n");
     } else if (action === "reset-failed") {
       if (unit === bot) remove("restarts");
     } else if (action === "start" || action === "restart") {
       appendFileSync(join(root, "transitions"), `${action} ${unit}\n`);
+      if (unit === bot && !read("local-id")) process.exit(1);
       write(unit, "active");
       if (unit === bot) {
+        write("container-image", read("local-id"));
         write("invocation", (Number(read("invocation")) + 1).toString().padStart(32, "0"));
         const fail = read("unhealthy") === "all" || read("unhealthy") === read("local-id");
         write("restarts", fail ? "1" : "0");
