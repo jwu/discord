@@ -1,5 +1,6 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { logReady } from "../bot_ready.ts";
 
@@ -54,11 +55,33 @@ switch (command) {
     output(`Avail\n${free}`);
     break;
   }
+  case "mktemp": {
+    const template = args.at(-1);
+    if (template.endsWith("/.discord-state.XXXXXX") && read("fail-state-mktemp")) process.exit(1);
+    const result = spawnSync("/usr/bin/mktemp", args, { encoding: "utf8" });
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    process.exitCode = result.status ?? 1;
+    if (result.status === 0 && template === join(releases, ".stage.XXXXXX") && read("seed-stale-state-stage")) {
+      const suffix = result.stdout.trim().split(".").at(-1);
+      const stale = join(state, "..", `.discord-state.${suffix}`);
+      mkdirSync(join(stale, "displaced"), { recursive: true });
+      writeFileSync(join(stale, "displaced", "feed.sqlite3"), "unrelated state from an earlier run");
+      write("stale-state-stage", stale);
+    }
+    break;
+  }
   case "mv": {
     // BSD mv has no -T flag. The fixture's rename destinations never name existing directories.
-    if (read("fail-install") && args.at(-1).endsWith("/discord-bot-egress.service")) {
-      remove("fail-install");
-      process.exit(1);
+    if (args.at(-1).endsWith("/discord-bot-egress.service")) {
+      if (read("fail-install-always")) {
+        appendFileSync(join(root, "failed-install-temps"), `${args.at(-2)}\n`);
+        process.exit(1);
+      }
+      if (read("fail-install")) {
+        remove("fail-install");
+        process.exit(1);
+      }
     }
     if (read("fail-pointers") && args.at(-1) === join(releases, "active")) process.exit(42);
     if (read("hold-settings-rename") && args.at(-1).endsWith("/settings.json")) {
@@ -107,6 +130,7 @@ switch (command) {
       for (const file of ["discord-bot.container", "discord-bot-egress.service", "egress-relay.mjs"]) {
         copyFileSync(join(repo, "deploy", file), join(args[5], "deploy", file));
       }
+      copyFileSync(join(repo, "migrate_feed.ts"), join(args[5], "migrate_feed.ts"));
     } else if (args[3] === "remove") rmSync(args[5], { recursive: true });
     break;
   case "podman":
@@ -125,8 +149,35 @@ switch (command) {
         break;
       }
       case "run": {
-        if (!args.includes("--log-driver=none")) throw new Error("Validation enabled host logging");
+        if (!args.includes("--log-driver=none")) throw new Error("Validation or migration enabled host logging");
         const mounted = args[args.indexOf("-v") + 1].split(":")[0];
+        if (args.includes("/app/migrate_feed.ts")) {
+          if (read(bot) || !args.includes(`${state}:/state:rw`)) throw new Error("Migration ran without stopping the Bot or mounting state");
+          const { migrateFeed } = await import("../migrate_feed.ts");
+          process.umask(0o077);
+          const link = fs.linkSync;
+          if (read("fail-second-migration-link")) {
+            let links = 0;
+            fs.linkSync = (source, target) => {
+              if (++links === 2) throw Object.assign(new Error("fixture second link failure"), { code: "EIO" });
+              link(source, target);
+              write("first-migration-link", target);
+            };
+            syncBuiltinESMExports();
+          }
+          try {
+            await migrateFeed(mounted, BigInt(args.at(-1)), state);
+          } catch (error) {
+            const first = read("first-migration-link");
+            if (first) write("after-migration-link", existsSync(first) ? "present" : "withdrawn");
+            write("migration-error", error.message);
+            process.exitCode = 1;
+          } finally {
+            fs.linkSync = link;
+            syncBuiltinESMExports();
+          }
+          break;
+        }
         const result = spawnSync(process.execPath, [join(repo, "check_settings.ts"), mounted], { stdio: "inherit" });
         process.exitCode = result.status ?? 1;
         break;

@@ -11,6 +11,7 @@
 !discord_mention.ts
 !discord_publish.ts
 !discord_reply.ts
+!migrate_feed.ts
 !project_agent.ts
 !project_channels.ts
 !project_feed.ts

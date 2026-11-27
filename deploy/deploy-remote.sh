@@ -295,21 +295,21 @@ stop_unit() {
 }
 
 apply_files() {
-  local record=$1 index dest dir temporary permissions
+  local record=$1 index dest dir permissions
   for index in "${!record_files[@]}"; do
     dest=${live_files[index]}
     if [[ -f "$record/${record_files[index]}" ]]; then
       dir=${dest%/*}
       if [[ ! -d "$dir" ]]; then mkdir -p -m 0700 -- "$dir"; fi
       check_dir "$dir"
-      temporary="$dir/$install_temp_name"
-      (set -C; : > "$temporary")
+      install_temp=$(mktemp "$dir/.discord-deploy.XXXXXX")
       permissions=0644
       if [[ "$index" == 0 ]]; then permissions=0600; fi
-      if ! install -m "$permissions" -- "$record/${record_files[index]}" "$temporary" || ! mv -Tf -- "$temporary" "$dest"; then
-        rm -f -- "$temporary"
+      if ! install -m "$permissions" -- "$record/${record_files[index]}" "$install_temp" || ! mv -Tf -- "$install_temp" "$dest"; then
+        remove_install_temp
         return 1
       fi
+      install_temp=
     else
       rm -f -- "$dest"
     fi
@@ -325,9 +325,7 @@ restore_state() {
     require_state_space "${state_dir%/*}" "$bytes"
   fi
   # Keep the displaced directory during manual rollback until the new active record is committed.
-  if [[ -n "$state_stage" ]]; then
-    mkdir -m 0700 -- "$state_stage"
-  else
+  if [[ -z "$state_stage" ]]; then
     state_stage=$(mktemp -d "${state_dir%/*}/.discord-state.XXXXXX")
   fi
   if [[ -d "$record/state" ]]; then cp -a -- "$record/state" "$state_stage/restored"; fi
@@ -343,7 +341,7 @@ restore_state() {
 }
 
 restore_previous_state() {
-  if [[ "$mode" == rollback && -d "$manual_state_stage/displaced" ]]; then
+  if [[ "$mode" == rollback && -n ${manual_state_stage:-} && -d "$manual_state_stage/displaced" ]]; then
     if [[ -d "$state_dir" ]]; then mv -T -- "$state_dir" "$manual_state_stage/interrupted"; fi
     mv -T -- "$manual_state_stage/displaced" "$state_dir"
   elif [[ "$mode" != rollback || ! -d "$before/state" || ! -d "$state_dir" ]]; then
@@ -410,13 +408,15 @@ recover() {
   fi
 }
 
-remove_install_temps() {
-  local dest
-  if [[ -z ${install_temp_name:-} ]]; then return; fi
-  for dest in "${live_files[@]}"; do
-    rm -f -- "${dest%/*}/$install_temp_name" || true
-  done
+remove_install_temp() {
+  if [[ -n ${install_temp:-} ]]; then rm -f -- "$install_temp" || true; fi
+  install_temp=
 }
+
+run_recovery() (
+  set -e
+  recover
+)
 
 cleanup() {
   local status=$? recovery_status=0
@@ -425,7 +425,7 @@ cleanup() {
   set +e
   exec 8<&-
   if ((status != 0)); then status=1; fi
-  remove_install_temps
+  remove_install_temp
   if ((status != 0)) && "$switching"; then
     if grep -Fx "current ${candidate##*/}" "$releases/active" >/dev/null 2>&1; then
       printf '发布指针已经提交，部署已生效。\n' >&2
@@ -435,13 +435,13 @@ cleanup() {
       local recovery_log=$before/recovery.log
       # Open the log separately so an open failure cannot skip recovery.
       if [[ ! -L "$recovery_log" && ( ! -e "$recovery_log" || -f "$recovery_log" ) ]] && { exec 7> "$recovery_log"; } 2>/dev/null; then
-        (set -e; recover) >&7 2>&1
+        run_recovery >&7 2>&1
         recovery_status=$?
         exec 7>&-
         cat "$recovery_log"
       else
         printf '无法写入恢复日志，继续回滚。\n' >&2
-        (exec 1>&2 || true; set -e; recover)
+        (exec 1>&2 || true; run_recovery)
         recovery_status=$?
       fi
       if ((recovery_status == 0)); then
@@ -456,8 +456,6 @@ cleanup() {
   if ((status == 0 || status == 2)) && [[ -n ${manual_state_stage:-} ]]; then
     rm -rf -- "$manual_state_stage"
   fi
-  remove_install_temps
-  if [[ -n ${pointers:-} ]]; then rm -f -- "$pointers"; fi
   if [[ -d "$worktree" ]]; then
     git -C "$checkout" worktree remove --force "$worktree" || printf '请检查未能移除的临时 worktree：%s\n' "$worktree" >&2
   fi
@@ -486,7 +484,6 @@ flock -n -E 75 9 8<&- || {
 read_pointers 8<&-
 stage=$(mktemp -d "$releases/.stage.XXXXXX" 8<&-)
 worktree=$stage/worktree
-install_temp_name=.discord-deploy.${stage##*.}
 
 if [[ "$mode" == rollback ]]; then
   exec 8<&-
@@ -494,7 +491,6 @@ if [[ "$mode" == rollback ]]; then
   target=$releases/$previous_name
   complete_record "$target" || fail '上一套发布记录不完整'
   require_switch_space "$releases" "$target/state"
-  manual_state_stage=${state_dir%/*}/.discord-state.${stage##*.}
   tag=$(< "$target/tag")
   candidate_id=$(< "$target/image-id")
   podman image exists "$candidate_id" || fail '上一套部署的镜像不可用'
@@ -538,9 +534,19 @@ else
   require_switch_space "$before"
 fi
 if [[ -d "$state_dir" ]]; then cp -a -- "$state_dir" "$before/state"; fi
+if [[ "$mode" == rollback && ( -d "$state_dir" || -d "$target/state" ) ]]; then
+  manual_state_stage=$(mktemp -d "${state_dir%/*}/.discord-state.XXXXXX")
+fi
 installing=true
-if [[ "$mode" == rollback ]]; then restore_state "$target" "$manual_state_stage"; fi
+if [[ "$mode" == rollback ]]; then restore_state "$target" "${manual_state_stage:-}"; fi
 if [[ ! -d "$state_dir" ]]; then mkdir -p -m 0700 -- "$state_dir"; fi
+if [[ "$mode" == deploy && -f "$worktree/migrate_feed.ts" ]]; then
+  rollback_bytes=0
+  if [[ -d "$before/state" ]]; then rollback_bytes=$(state_copy_bytes "$before/state"); fi
+  podman run --rm --network none --userns keep-id --read-only --log-driver=none --entrypoint node \
+    -v "$candidate/settings.json:/run/discord-bot/settings.json:ro" -v "$state_dir:/state:rw" "$candidate_id" \
+    /app/migrate_feed.ts /run/discord-bot/settings.json "$rollback_bytes" || fail '共享播报库迁移失败'
+fi
 apply_files "$candidate"
 podman tag "$candidate_id" "$image:local"
 if "$egress_changed"; then
