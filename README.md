@@ -45,11 +45,17 @@ npm start -- ./settings.test.json
 | `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报事件年龄上限，单位为分钟，默认 60。入队时适用于所有类型，即时待发批次在发送结果仍可确定为未送达时也会检查。 |
 | `STATE_PATH` | 播报 SQLite 的基础路径，默认 `github-discord.sqlite3`。每个频道的文件名会加入频道 ID。 |
 | `DISCORD_ASK_STATE_PATH` | Pi Durable 的 SQLite 路径，默认配置值 `discord-ask.sqlite3`。`:memory:` 使用内存库。已有 `.messages.sqlite3` 后缀时直接使用，末尾是 `.sqlite3` 时替换为 `.messages.sqlite3`，其余路径追加 `.messages.sqlite3`。 |
-| `DISCORD_MODEL_PROVIDER` | `openai` 或 `magpie`，默认 `openai`。 |
-| `DISCORD_ASK_MODEL` | 播报和问答共用的模型 ID。OpenAI 默认 `gpt-5-mini`，Magpie 默认 `group/workhorse`。 |
+| `DISCORD_MODEL_PROVIDER` | 三种用途共用的模型服务，支持 `openai` 或 `magpie`，默认 `openai`。 |
+| `DISCORD_ASK_MODEL` | 问答模型 ID。OpenAI 默认 `gpt-5-mini`，Magpie 默认 `group/workhorse`。 |
+| `DISCORD_ANNOUNCE_MODEL` | 即时播报模型 ID，省略或留空时使用解析后的问答模型。 |
+| `DISCORD_DIGEST_MODEL` | 定时汇总模型 ID，省略或留空时使用解析后的问答模型。 |
 | `MAGPIE_BASE_URL` | Magpie 的 Chat Completions API 地址，默认 `http://127.0.0.1:3425/v1`。 |
 | `MAGPIE_API_KEY` | Magpie 接口凭据。本机默认值为 `magpie`，受保护的独立入口可显式配置。 |
-| `MAGPIE_ALLOW_UNLISTED_MODEL` | 当明确填写了 `DISCORD_ASK_MODEL`，且 Magpie 可以按 ID 请求该模型，但未在 `/v1/models` 列出时，可设为 `true`。 |
+| `MAGPIE_ALLOW_UNLISTED_MODEL` | 可设为 `true`，允许使用三项模型配置中显式填写且 Magpie 可按 ID 请求的模型，即使 `/v1/models` 未列出该 ID。 |
+
+启动时会验证并打印各用途实际使用的模型 ID。Magpie 启动校验只读取一次模型目录。候选镜像的离线配置检查只验证模型 ID 格式。运行时失败会由当前模型的重试和待发机制处理。
+
+问答、即时播报和定时汇总的任务、风格和格式分别写在 [prompts/ask.md](prompts/ask.md)、[prompts/announce.md](prompts/announce.md) 和 [prompts/digest.md](prompts/digest.md)。提示词随镜像发布，修改后需要发新 Release。启动及候选镜像的离线配置检查都会验证三个文件可读且非空，启动日志会记录各文件的 SHA-256。安全和事实护栏由代码固定追加到每份提示词之后。
 
 播报每轮读取到期频道所订阅仓库的最近 100 条 GitHub Events，问答读取最近 30 条。高频仓库或长时间停机可能超出这个窗口，事件到达也可能延迟。问题和相关事件会发送给模型服务。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
@@ -105,7 +111,7 @@ npm start -- ./settings.test.json
 
 入队时以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。从未尝试发送或明确未送达的即时批次每轮重新检查时效，有剩余事件时按需重新生成摘要。定时汇总的事件只在入队时检查时效。事件类型切换即时和汇总后，待发事件各自沿用入队时的模式，已有汇总窗口保留原到期时间，新事件按切换后的模式入队。较短的时效会略过更多延迟到达的 GitHub 事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
-数组或省略 `events` 时沿用原有播报会话键 `announce:<仓库>`，自定义数组类型集以 `:<排序后的类型列表>` 为后缀。对象配置中的即时播报使用 `announce:immediate:<频道 ID>:<仓库>:<排序后的即时类型列表>`，定时汇总使用 `announce:digest:<频道 ID>:<事件类型>:<排序后的订阅仓库列表>`。键中的类型使用 GitHub Events 名称，例如 `IssuesEvent`，列表用逗号分隔。仓库订阅集合变更时，汇总使用对应集合的会话上下文。
+每个即时播报批次和定时汇总窗口都从空模型上下文开始。即时键是 `announce:batch:<批次 ID>:<attempt>`，批次 ID 已包含频道。汇总键是 `digest:<频道 ID>:<窗口批次 ID>:<attempt>`，窗口批次 ID 随窗口的事件集合变化。同一批次的生成结果未知时，Bot 用原会话和 request ID 恢复同一笔 Durable 提交。仅在该次生成已结算但没有可用摘要时，Bot 才递增 `attempt` 并开新会话。如果进程在模型结果提交前中断，Pi Durable 恢复同一笔提交时可能再次调用该模型。
 
 ## 测试环境联调
 
@@ -124,6 +130,10 @@ npm start -- ./settings.test.json
 订阅被移除时，Bot 会从尚未尝试发送或明确未送达的批次中滤掉相应事件。有剩余事件的汇总窗口沿用原到期时间。暂停期间仍会重试结果未知的批次，其余批次留待恢复订阅后再过滤和发送，即时批次在暂停期间整批过期后会删除。
 
 重试的去重保证限于 Discord 的 nonce 去重时间窗。若 Discord 已接受消息、本地仍未确认，且恢复重试时已超出去重时间窗，可能重复播报。Pi Durable 按消息 ID 对同一提问去重。重启时尚未发送的 Discord 问答回复不会自动补发。
+
+每次播报生成尝试都会持久化一个会话和索引项。使用 Pi Durable 1.6.1 和模拟模型各生成 100 批时，8 条事件的即时批次约增加 10 KiB，50 条事件的汇总批次约增加 25 KiB。每千批约为 10 到 25 MiB，实际增长随事件字段、摘要和额外生成次数变化。旧的长期播报会话也会保存在库里。Pi Durable 1.6.1 缺少逐会话删除或归档的公开接口，因此整库保留。
+
+需要释放在线空间时，可在确认没有待恢复的生成请求后正常停机，备份并归档整个 `*.messages.sqlite3` 数据库及仍在的 WAL 和 SHM 配套文件，然后启动以创建新库。归档包含当时的问答和播报会话及去重记录，新库从空记录开始。各频道的播报 SQLite 库继续保存已见事件、待发队列和已生成的摘要。
 
 用 `npm run typecheck` 运行严格类型检查。用 `npm test` 离线验证旧库兼容、播报补发、频道订阅与轮询调度、汇总窗口与会话隔离、问答持久化。
 

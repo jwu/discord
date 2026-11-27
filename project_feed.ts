@@ -138,9 +138,6 @@ function createProjectFeed(db: DatabaseSync, {
 }: FeedOptions) {
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementIntervals?.keys() ?? announcementTypes ?? defaultAnnouncementTypes);
-  const immediateTypes = announcementIntervals
-    ? [...announcementIntervals].filter(([, interval]) => interval === null).map(([type]) => type)
-    : announcementTypes;
   const knownRepo = db.prepare("SELECT 1 FROM repositories WHERE name = ?");
   const addRepo = db.prepare("INSERT INTO repositories VALUES (?)");
   const recordEvent = db.prepare("INSERT OR IGNORE INTO seen VALUES (?)");
@@ -322,7 +319,7 @@ function createProjectFeed(db: DatabaseSync, {
           if (!content) {
             if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
             content = await summarizeDigest({
-              channelId, repos, eventType, events,
+              channelId, eventType, events, batchId: id, attempt: row.attempt,
               requestId: `announcement:${id}:${row.attempt}`,
               signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]),
             });
@@ -393,8 +390,8 @@ function createProjectFeed(db: DatabaseSync, {
             content = await summarize({
               repo: row.repo,
               events,
-              announcementTypes: immediateTypes,
-              channelId: announcementIntervals ? channelId : undefined,
+              batchId: id,
+              attempt,
               requestId: `announcement:${id}:${attempt}`,
               signal: AbortSignal.any([signal, AbortSignal.timeout(90_000)]),
             });

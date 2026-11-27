@@ -1,9 +1,10 @@
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
-import { configureBotModels } from "./bot_models.ts";
+import { readBotModelSettings } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { messageStatePath } from "./discord_mention.ts";
 import { projectChannels } from "./project_channels.ts";
+import { loadProjectPrompts } from "./project_prompts.ts";
 
 function statePathIsValid(path: string) {
   return path.startsWith("/state/") && posix.resolve(path).startsWith("/state/") &&
@@ -42,25 +43,12 @@ export async function checkSettings(path: string) {
   const maxAge = Number(env.ANNOUNCEMENT_MAX_AGE_MINUTES ?? "1");
   if (!Number.isSafeInteger(maxAge) || maxAge < 1) throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
 
-  const provider = env.DISCORD_MODEL_PROVIDER?.trim() || "openai";
-  if (provider === "openai") {
-    try {
-      await configureBotModels(env);
-    } catch {
-      throw new Error("请检查 OpenAI 凭据和模型配置");
-    }
-  } else if (provider === "magpie") {
-    const endpoint = URL.parse(env.MAGPIE_BASE_URL?.trim() || "http://127.0.0.1:3425/v1");
-    if (!endpoint || !["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-      throw new Error("MAGPIE_BASE_URL 必须是有效的 HTTP(S) API 地址");
-    }
-  } else {
-    throw new Error("DISCORD_MODEL_PROVIDER 必须是 openai 或 magpie");
-  }
+  readBotModelSettings(env);
+  loadProjectPrompts();
   return { sharedFeedPath, channels };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
   try {
     if (!process.argv[2]) throw new Error("请提供配置文件路径");
     await checkSettings(process.argv[2]);

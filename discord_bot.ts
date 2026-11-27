@@ -10,6 +10,7 @@ import { discordText, fetchProjectActivity, openProjectAgent } from "./project_a
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
+import { loadProjectPrompts } from "./project_prompts.ts";
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "Unknown error";
@@ -37,9 +38,11 @@ async function main() {
     throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
   }
   const githubToken = env.GITHUB_TOKEN?.trim();
-  const { models, model } = await configureBotModels(env);
+  const prompts = loadProjectPrompts(console.log);
+  const { models, modelRefs } = await configureBotModels(env);
+  console.log(`模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}`);
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
-  const agent = await openProjectAgent({ models, model, statePath });
+  const agent = await openProjectAgent({ models, modelRefs, prompts, statePath });
   console.log(`Pi Durable SQLite 路径为 ${statePath}`);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],

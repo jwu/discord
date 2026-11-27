@@ -7,6 +7,7 @@ import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild,
 import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { untilAborted, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
 import { openProjectAgent } from "./project_agent.ts";
+import { loadProjectPrompts } from "./project_prompts.ts";
 
 const botId = "123";
 const snapshot = { fetchedAt: "now", repositories: [{ repo: "owner/repo", events: [] }] };
@@ -259,7 +260,10 @@ test("a timed-out Durable request aborts the provider and holds the slot until g
     await releaseProvider.promise;
     return fauxAssistantMessage("Too late");
   }, fauxAssistantMessage("Next answer")]);
-  const agent = await openProjectAgent({ statePath: ":memory:", models, model: { provider: "faux", modelId: "faux-1" } });
+  const model = { provider: "faux", modelId: "faux-1" };
+  const agent = await openProjectAgent({
+    statePath: ":memory:", models, modelRefs: { ask: model, announce: model, digest: model }, prompts: loadProjectPrompts(),
+  });
   try {
     const { receive, activity, replies } = harness({ ask: (request) => agent.ask({
       ...request,
