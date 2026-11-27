@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectSnapshot } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
-import { openProjectFeed } from "./project_feed.ts";
+import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
+import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
 
 const model = { provider: "faux", modelId: "faux-1" };
 const fetchedAt = "2026-01-01T00:00:00.000Z";
@@ -185,6 +187,165 @@ test("the shared agent announces only new events and retries a saved Discord sen
   }
 });
 
+test("shutdown releases a hung publish and preserves its pending message across restart", { timeout: 2_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-abort-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const shutdown = new AbortController();
+  const started = Promise.withResolvers<AbortSignal>();
+  const response = Promise.withResolvers<void>();
+  const sent: { content: string; nonce: string }[] = [];
+  const options = {
+    statePath, channelId: "channel", repos: [repo],
+    summarize: async () => "saved announcement",
+    onError: (repo: string, reason: string) => assert.fail(`${repo}: ${reason}`),
+  };
+  const baseline: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [] }] };
+  const snapshot: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [
+    { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` },
+  ] }] };
+  try {
+    const feed = openProjectFeed({
+      ...options,
+      publish: (message, signal) => {
+        sent.push(message);
+        started.resolve(signal);
+        return response.promise;
+      },
+    });
+    try {
+      await feed.tick(baseline, shutdown.signal);
+      const tick = feed.tick(snapshot, shutdown.signal);
+      const publishSignal = await Promise.race([started.promise, tick]);
+      assert.ok(publishSignal);
+      shutdown.abort();
+      await assert.rejects(tick, { name: "AbortError" });
+      assert.equal(publishSignal.reason, shutdown.signal.reason);
+    } finally {
+      shutdown.abort();
+      feed.close();
+    }
+    response.resolve();
+    await nextTurn();
+    {
+      using store = new DatabaseSync(statePath, { readOnly: true });
+      assert.deepEqual(store.prepare("SELECT substr(id, 1, 24) AS nonce, content FROM pending_announcements").all().map((row) => ({ ...row })), sent);
+    }
+    const retryOptions = {
+      ...options,
+      summarize: async () => assert.fail("the saved content should be reused"),
+      publish: async (message: { content: string; nonce: string }) => sent.push(message),
+    };
+    const later = { ...snapshot, fetchedAt: "2026-01-02T00:00:00.000Z" };
+    const signal = AbortSignal.timeout(1_000);
+    const paused = openProjectFeed({
+      ...retryOptions, announcementTypes: [],
+      publish: async (message) => {
+        sent.push(message);
+        throw new AnnouncementRejected(new Error("missing permission"));
+      },
+      onError: (_repo, reason) => assert.equal(reason, "Error"),
+    });
+    try {
+      await paused.tick(later, signal);
+      assert.equal(paused.hasUnconfirmedSends(), true);
+      assert.deepEqual(sent, [sent[0], sent[0]]);
+    } finally {
+      paused.close();
+    }
+    const retry = openProjectFeed(retryOptions);
+    try {
+      await retry.tick(later, signal);
+      await retry.tick(later, signal);
+    } finally {
+      retry.close();
+    }
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("overlapping retries keep the original nonce when the timed-out send is later rejected", { timeout: 2_000 }, async () => {
+  const repo = "owner/project";
+  const shutdown = new AbortController();
+  const response = Promise.withResolvers<void>();
+  const sent: { content: string; nonce: string }[] = [];
+  const errors: string[] = [];
+  let publishSignal: AbortSignal | undefined;
+  const feed = openProjectFeed({
+    statePath: ":memory:", channelId: "channel", repos: [repo], publishTimeoutMs: 10,
+    summarize: async () => "saved announcement",
+    publish: async (message, signal) => {
+      sent.push(message);
+      if (sent.length === 1) {
+        publishSignal = signal;
+        return response.promise;
+      }
+      if (sent.length === 2) {
+        response.reject(new AnnouncementRejected(new Error("missing permission")));
+        throw new Error("retry response lost");
+      }
+    },
+    onError: (_repo, reason) => errors.push(reason),
+  });
+  const snapshot: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [
+    { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` },
+  ] }] };
+  // AbortSignal.timeout uses an unref'ed timer; keep the hung publish test alive.
+  using watchdog = setTimeout(() => shutdown.abort(new Error("publish did not time out")), 1_000);
+  try {
+    await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, shutdown.signal);
+    await feed.tick(snapshot, shutdown.signal);
+    assert.deepEqual(errors, ["TimeoutError"]);
+    assert.equal(publishSignal?.reason?.name, "TimeoutError");
+    await feed.tick(snapshot, shutdown.signal);
+    assert.equal(feed.hasUnconfirmedSends(), true);
+    const later = { ...snapshot, fetchedAt: "2026-01-02T00:00:00.000Z" };
+    await feed.tick(later, shutdown.signal);
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
+    assert.deepEqual(errors, ["TimeoutError", "Error"]);
+  } finally {
+    feed.close();
+  }
+});
+
+test("migration preserves the nonce and summary of a legacy pending send", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-migration-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const id = "a".repeat(64);
+  const sent: { content: string; nonce: string }[] = [];
+  try {
+    {
+      using store = new DatabaseSync(statePath);
+      store.exec(`
+        CREATE TABLE pending_announcements (
+          id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, repo TEXT NOT NULL,
+          events TEXT NOT NULL, content TEXT, attempt INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      const events = [{ id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` }];
+      store.prepare("INSERT INTO pending_announcements VALUES (?, ?, ?, ?, ?, 0)")
+        .run(id, "channel", repo, JSON.stringify(events), "legacy summary");
+    }
+    const feed = openProjectFeed({
+      statePath, channelId: "channel", repos: [repo],
+      summarize: async () => assert.fail("the legacy summary should be reused"),
+      publish: async (message) => sent.push(message),
+      onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
+    });
+    try {
+      await feed.tick({ fetchedAt: "2026-01-02T00:00:00.000Z", repositories: [] }, AbortSignal.timeout(1_000));
+    } finally {
+      feed.close();
+    }
+    assert.deepEqual(sent, [{ content: "legacy summary", nonce: id.slice(0, 24) }]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("channel subscriptions preserve legacy feed state and scope ask history to the repository set", () => {
   const legacy = "123456789012345678";
   const extra = "123456789012345679";
@@ -205,8 +366,11 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
   const filtered = projectChannels({}, { [extra]: { repos: ["owner/extra", "owner/shared"], events: ["issues", "issues"] } });
   assert.equal(filtered.get(extra)?.askScope, subscriptions.get(extra)?.askScope);
   assert.deepEqual(filtered.get(extra)?.announcementTypes, ["IssuesEvent"]);
-  for (const events of [["commits"], "push", null]) {
-    assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 必须是数组/);
+  for (const events of [[], {}]) {
+    assert.deepEqual(projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).get(extra)?.announcementTypes, []);
+  }
+  for (const events of [["commits"], "push", null, { issues: true }]) {
+    assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 允许数组或空对象/);
   }
   const narrowed = projectChannels({
     ...env,
@@ -222,14 +386,237 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
   }), /至少一个有效的/);
 });
 
+test("channel poll intervals accept overrides and fall back to the global interval", () => {
+  const legacy = "123456789012345678";
+  const array = "123456789012345679";
+  const object = "123456789012345680";
+  const fastest = "123456789012345681";
+  const slowest = "123456789012345682";
+  const repos = ["owner/shared"];
+  const env = {
+    DISCORD_CHANNEL_ID: legacy,
+    GITHUB_REPOS: "owner/legacy",
+    POLL_INTERVAL_SECONDS: "120",
+    DISCORD_CHANNEL_REPOS: JSON.stringify({
+      [array]: repos,
+      [object]: { repos },
+      [fastest]: { repos, pollIntervalSeconds: 60 },
+      [slowest]: { repos, pollIntervalSeconds: 2_147_483 },
+    }),
+  };
+  const routes = projectChannels(env);
+  for (const id of [legacy, array, object]) assert.equal(routes.get(id)?.pollIntervalSeconds, 120);
+  assert.equal(routes.get(fastest)?.pollIntervalSeconds, 60);
+  assert.equal(routes.get(slowest)?.pollIntervalSeconds, 2_147_483);
+  assert.equal(projectChannels({}, { [array]: repos }).get(array)?.pollIntervalSeconds, 300);
+  assert.equal(projectChannels({ DISCORD_CHANNEL_ID: legacy, GITHUB_REPOS: "owner/legacy" }).get(legacy)?.pollIntervalSeconds, 300);
+});
+
+test("channel poll intervals reject invalid JSON values and unknown subscription fields", () => {
+  const channel = "123456789012345678";
+  const repos = ["owner/shared"];
+  for (const pollIntervalSeconds of [59, 2_147_484, 60.5, "60", null, true]) {
+    const env = { DISCORD_CHANNEL_REPOS: JSON.stringify({ [channel]: { repos, pollIntervalSeconds } }) };
+    assert.throws(() => projectChannels(env), new RegExp(`频道 ${channel} 的 pollIntervalSeconds 必须是 60 到 2147483 之间的整数`));
+  }
+  assert.throws(() => projectChannels({}, { [channel]: { repos, pollIntervalSeconds: 60, interval: 120 } }), /订阅对象只支持 repos、events 和 pollIntervalSeconds/);
+  assert.throws(() => projectChannels({ POLL_INTERVAL_SECONDS: "59" }, { [channel]: repos }), /POLL_INTERVAL_SECONDS 必须是 60 到 2147483 之间的整数/);
+});
+
+test("poll planning finds due channels and waits for the earliest completion-based deadline", () => {
+  const fast = { repos: ["owner/shared", "owner/fast"], nextAt: 0 };
+  const slow = { repos: ["owner/shared", "owner/slow"], nextAt: 0 };
+  const channels = [fast, slow];
+  assert.deepEqual(planProjectPoll(channels, 0), { due: channels, delayMs: 0 });
+
+  fast.nextAt = nextProjectPollAt(5_000, 60);
+  slow.nextAt = nextProjectPollAt(12_000, 120);
+  assert.deepEqual(planProjectPoll(channels, 12_000), { due: [], delayMs: 53_000 });
+  assert.deepEqual(planProjectPoll(channels, 65_000), { due: [fast], delayMs: 0 });
+
+  fast.nextAt = nextProjectPollAt(75_000, 60);
+  assert.deepEqual(planProjectPoll(channels, 75_000), { due: [], delayMs: 57_000 });
+  assert.deepEqual(planProjectPoll(channels, 132_000), { due: [slow], delayMs: 0 });
+  assert.deepEqual(planProjectPoll(channels, 135_000), { due: channels, delayMs: 0 });
+});
+
+test("polls schedule retries after a fetch failure and continue after a channel failure", async () => {
+  const fetchError = new Error("fetch failed");
+  const tickError = new Error("tick failed");
+  const errors: unknown[] = [];
+  const successfulTicks: ProjectSnapshot[] = [];
+  let snapshot: ProjectSnapshot | undefined;
+  let now = 1;
+  const channels = [
+    {
+      channelId: "first", repos: ["owner/first"], pollIntervalSeconds: 60, nextAt: 0,
+      openFeed: () => assert.fail("should keep the open feed"),
+      feed: {
+        async tick() {
+          now += 2;
+          throw tickError;
+        },
+        close() {},
+      },
+    },
+    {
+      channelId: "second", repos: ["owner/second"], pollIntervalSeconds: 120, nextAt: 0,
+      openFeed: () => assert.fail("should keep the open feed"),
+      feed: {
+        async tick(snapshot: ProjectSnapshot) {
+          now += 3;
+          successfulTicks.push(snapshot);
+        },
+        close() {},
+      },
+    },
+  ];
+  const options = {
+    signal: new AbortController().signal,
+    now: () => now,
+    fetchActivity: async () => {
+      if (!snapshot) throw fetchError;
+      return snapshot;
+    },
+    onOpenError: (_channelId: string, error: unknown) => assert.ifError(error),
+    onFetchError: (error: unknown) => errors.push(error),
+    onTickError: (error: unknown) => errors.push(error),
+  };
+  await pollProjectChannels(channels, options);
+  assert.deepEqual(errors, [fetchError]);
+  assert.deepEqual(successfulTicks, []);
+  assert.deepEqual(channels.map(({ nextAt }) => nextAt), [60_001, 120_001]);
+
+  now = 120_001;
+  snapshot = { fetchedAt, repositories: [] };
+  await pollProjectChannels(channels, options);
+  assert.deepEqual(errors, [fetchError, tickError]);
+  assert.deepEqual(successfulTicks, [snapshot]);
+  assert.deepEqual(channels.map(({ nextAt }) => nextAt), [180_003, 240_006]);
+});
+
+test("the polling loop waits for the earliest channel and retries a feed that failed to open", { timeout: 2_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-poll-"));
+  const badPath = join(directory, "unavailable.sqlite3");
+  const shutdown = new AbortController();
+  const opened: [string, number][] = [];
+  const failed: [string, number][] = [];
+  const requested: [number, readonly string[]][] = [];
+  const published: [string, number][] = [];
+  const closed: string[] = [];
+  const delays: number[] = [];
+  let now = 0;
+  const healthyRepo = "owner/healthy";
+  const recoveringRepo = "owner/recovering";
+  const channels = ([
+    ["recovering", recoveringRepo, 90, badPath],
+    ["healthy", healthyRepo, 60, join(directory, "healthy.sqlite3")],
+  ] as const).map(([channelId, repo, pollIntervalSeconds, statePath]) => ({
+    channelId, repos: [repo], pollIntervalSeconds,
+    openFeed() {
+      opened.push([channelId, now]);
+      const feed = openProjectFeed({
+        statePath, channelId, repos: [repo],
+        summarize: async ({ events }) => events.map(({ id }) => id).join(","),
+        publish: async ({ content }) => published.push([content, now]),
+        onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
+      });
+      return { tick: feed.tick, close() { feed.close(); closed.push(channelId); } };
+    },
+  }));
+  try {
+    await mkdir(badPath);
+    await runProjectPoll(channels, {
+      signal: shutdown.signal,
+      now: () => now,
+      wait: async (delayMs) => {
+        delays.push(delayMs);
+        if (now === 90_000) await rm(badPath, { recursive: true });
+        if (delays.length === 7) shutdown.abort();
+        now += delayMs;
+      },
+      fetchActivity: async (repos) => {
+        requested.push([now, repos]);
+        const repositories = repos.map((repo) => {
+          const event = (id: string) => ({ id, type: "PushEvent" as const, at: fetchedAt, url: `https://github.com/${repo}` });
+          const events = [event(`${repo}/baseline`)];
+          if (now >= (repo === healthyRepo ? 60_000 : 270_000)) events.unshift(event(`${repo}/new`));
+          return { repo, events };
+        });
+        return { fetchedAt, repositories };
+      },
+      onOpenError: (channelId, error) => {
+        assert.match(String(error), /unable to open database file/);
+        failed.push([channelId, now]);
+      },
+      onFetchError: assert.ifError,
+      onTickError: assert.ifError,
+    });
+    assert.deepEqual(delays, [60_000, 30_000, 30_000, 60_000, 60_000, 30_000, 30_000]);
+    assert.deepEqual(opened, [["recovering", 0], ["healthy", 0], ["recovering", 90_000], ["recovering", 180_000]]);
+    assert.deepEqual(failed, [["recovering", 0], ["recovering", 90_000]]);
+    assert.deepEqual(requested, [
+      [0, [healthyRepo]], [60_000, [healthyRepo]], [120_000, [healthyRepo]],
+      [180_000, [recoveringRepo, healthyRepo]], [240_000, [healthyRepo]], [270_000, [recoveringRepo]],
+    ]);
+    assert.deepEqual(published, [[`${healthyRepo}/new`, 60_000], [`${recoveringRepo}/new`, 270_000]]);
+    assert.deepEqual(closed, ["recovering", "healthy"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the polling loop aborts while sleeping at the maximum configured interval", { timeout: 2_000 }, async (context) => {
+  const shutdown = new AbortController();
+  const signal = AbortSignal.any([shutdown.signal, context.signal]);
+  const sleeping = Promise.withResolvers<void>();
+  let ticks = 0;
+  let closes = 0;
+  const task = runProjectPoll([{
+    channelId: "channel", repos: ["owner/project"], pollIntervalSeconds: 2_147_483,
+    openFeed: () => ({
+      async tick() { ticks++; },
+      close() { closes++; },
+    }),
+  }], {
+    signal,
+    now: () => 100,
+    wait: async (delayMs, waitSignal) => {
+      assert.equal(delayMs, 2_147_483_000);
+      assert.equal(waitSignal, signal);
+      const timer = sleep(delayMs, undefined, { signal: waitSignal });
+      sleeping.resolve();
+      await timer;
+    },
+    fetchActivity: async () => ({ fetchedAt, repositories: [] }),
+    onOpenError: (_channelId, error) => assert.ifError(error),
+    onFetchError: assert.ifError,
+    onTickError: assert.ifError,
+  });
+  try {
+    await Promise.race([sleeping.promise, task]);
+    assert.equal(ticks, 1);
+    assert.equal(closes, 0);
+  } finally {
+    shutdown.abort();
+    await task;
+  }
+  assert.equal(ticks, 1);
+  assert.equal(closes, 1);
+});
+
 test("settings.json supplies subscriptions, native JSON values, and model credentials", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-settings-"));
   const file = join(directory, "settings.json");
   const channel = "123456789012345678";
+  const additional = "123456789012345680";
   const settings = {
     DISCORD_BOT_TOKEN: "test-bot-token",
     DISCORD_GUILD_ID: "123456789012345679",
-    DISCORD_CHANNEL_REPOS: { [channel]: { repos: ["owner/project"], events: ["pull_request"] } },
+    DISCORD_CHANNEL_REPOS: {
+      [channel]: { repos: ["owner/project", "owner/shared"], events: ["pull_request"], pollIntervalSeconds: 120 },
+      [additional]: ["owner/shared", "owner/other"],
+    },
     DISCORD_MODEL_PROVIDER: "openai",
     OPENAI_API_KEY: "test-model-key-from-file",
     POLL_INTERVAL_SECONDS: 60,
@@ -245,16 +632,22 @@ test("settings.json supplies subscriptions, native JSON values, and model creden
     assert.equal(env.POLL_INTERVAL_SECONDS, "60");
     assert.equal(env.ANNOUNCEMENT_MAX_AGE_MINUTES, "75");
     assert.equal(env.MAGPIE_ALLOW_UNLISTED_MODEL, "false");
-    const route = projectChannels(env, channelRepos).get(channel);
-    assert.deepEqual(route?.repos, ["owner/project"]);
+    const routes = projectChannels(env, channelRepos);
+    const route = routes.get(channel);
+    assert.deepEqual(route?.repos, ["owner/project", "owner/shared"]);
     assert.deepEqual(route?.announcementTypes, ["PullRequestEvent"]);
+    assert.equal(route?.pollIntervalSeconds, 120);
     assert.equal(route?.feedStatePath, join(directory, `feed.${channel}.sqlite3`));
+    assert.deepEqual(routes.get(additional)?.repos, ["owner/shared", "owner/other"]);
+    assert.equal(routes.get(additional)?.pollIntervalSeconds, 60);
     const { models } = await configureBotModels(env);
     assert.equal((await models.getAuth("openai"))?.auth.apiKey, settings.OPENAI_API_KEY);
     await writeFile(file, JSON.stringify({ ...settings, DISCORD_GUILD_ID: 123456 }));
     assert.throws(() => readBotSettings(file), /DISCORD_GUILD_ID 必须是字符串/);
     await writeFile(file, JSON.stringify({ ...settings, ANNOUNCEMENT_MAX_AGE_MINUTES: "75" }));
     assert.throws(() => readBotSettings(file), /ANNOUNCEMENT_MAX_AGE_MINUTES 必须是整数/);
+    await writeFile(file, JSON.stringify({ ...settings, POLL_INTERVAL_SECONDS: "60" }));
+    assert.throws(() => readBotSettings(file), /POLL_INTERVAL_SECONDS 必须是整数/);
     await writeFile(file, JSON.stringify({ ...settings, DISCORD_CHANNEL_ID: channel }));
     assert.throws(() => readBotSettings(file), /未知的配置字段/);
   } finally {
@@ -275,11 +668,16 @@ test("a subscription file supplies the routes while retaining the existing chann
   };
   try {
     assert.throws(() => projectChannels(env), /无法读取 DISCORD_CHANNEL_REPOS_FILE/);
-    await writeFile(file, JSON.stringify({ [existing]: ["owner/current"], [additional]: ["owner/shared"] }, null, 2));
+    await writeFile(file, JSON.stringify({
+      [existing]: ["owner/current", "owner/shared"],
+      [additional]: { repos: ["owner/shared", "owner/other"], pollIntervalSeconds: 180 },
+    }, null, 2));
     const routes = projectChannels(env);
     assert.deepEqual([...routes.keys()], [existing, additional]);
-    assert.deepEqual(routes.get(existing)?.repos, ["owner/current"]);
+    assert.deepEqual(routes.get(existing)?.repos, ["owner/current", "owner/shared"]);
     assert.equal(routes.get(existing)?.feedStatePath, env.STATE_PATH);
+    assert.deepEqual(routes.get(additional)?.repos, ["owner/shared", "owner/other"]);
+    assert.equal(routes.get(additional)?.pollIntervalSeconds, 180);
     assert.equal(routes.get(additional)?.feedStatePath, join(directory, `feed.${additional}.sqlite3`));
     assert.throws(() => projectChannels({ ...env, DISCORD_CHANNEL_REPOS: '{}' }), /只能设置一个/);
     assert.throws(() => projectChannels({ ...env, DISCORD_CHANNEL_ID: "123456789012345680" }), /必须包含 DISCORD_CHANNEL_ID/);
@@ -288,17 +686,20 @@ test("a subscription file supplies the routes while retaining the existing chann
   }
 });
 
-test("overlapping subscriptions filter announcements per channel and keep deduplication independent", async () => {
+test("overlapping and disjoint subscriptions isolate repository routing and event filters per channel", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-routes-"));
   const first = "123456789012345678";
   const second = "123456789012345679";
   const paused = "123456789012345680";
+  const isolated = "123456789012345681";
   const shared = "owner/shared";
   const privateRepo = "owner/private";
+  const isolatedRepo = "owner/isolated";
   const routes = projectChannels({ STATE_PATH: join(directory, "feed.sqlite3") }, {
     [first]: [shared, privateRepo],
     [second]: { repos: [shared], events: ["issues", "push"] },
     [paused]: { repos: [shared], events: [] },
+    [isolated]: [isolatedRepo],
   });
   const outputs: { channel: string; content: string; nonce: string }[] = [];
   const signal = AbortSignal.timeout(10_000);
@@ -317,7 +718,7 @@ test("overlapping subscriptions filter announcements per channel and keep dedupl
     }
     const baseline: ProjectSnapshot = {
       fetchedAt,
-      repositories: [shared, privateRepo].map((repo) => ({ repo, events: [] })),
+      repositories: [shared, privateRepo, isolatedRepo].map((repo) => ({ repo, events: [] })),
     };
     const snapshot: ProjectSnapshot = {
       fetchedAt,
@@ -330,6 +731,7 @@ test("overlapping subscriptions filter announcements per channel and keep dedupl
           { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${shared}` },
         ] },
         { repo: privateRepo, events: [{ id: "private-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${privateRepo}` }] },
+        { repo: isolatedRepo, events: [{ id: "isolated-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${isolatedRepo}` }] },
       ],
     };
     for (const feed of feeds) await feed.tick(baseline, signal);
@@ -340,6 +742,7 @@ test("overlapping subscriptions filter announcements per channel and keep dedupl
       [first, `${shared}: PushEvent, IssuesEvent, PullRequestEvent, ReleaseEvent`],
       [first, `${privateRepo}: PushEvent`],
       [second, `${shared}: PushEvent, IssuesEvent`],
+      [isolated, `${isolatedRepo}: PushEvent`],
     ]);
     assert.notEqual(outputs[0].nonce, outputs[2].nonce);
   } finally {
@@ -348,7 +751,102 @@ test("overlapping subscriptions filter announcements per channel and keep dedupl
   }
 });
 
-test("narrowing a subscription removes excluded queued events and regenerates mixed summaries", async () => {
+test("staggered channel polls fetch normalized shared repositories once and route every event to the due subscriptions", async () => {
+  const fast = "123456789012345678";
+  const slow = "123456789012345679";
+  const shared = "owner/shared";
+  const fastRepo = "owner/fast";
+  const slowRepo = "owner/slow";
+  const routes = projectChannels({ STATE_PATH: ":memory:" }, {
+    [fast]: { repos: [" Owner/Shared ", shared, "OWNER/FAST", fastRepo], events: ["push"], pollIntervalSeconds: 60 },
+    [slow]: { repos: ["OWNER/SHARED", slowRepo], events: ["push", "issues"], pollIntervalSeconds: 90 },
+  });
+  const events = new Map([
+    [shared, [
+      { id: "shared-issue", type: "IssuesEvent", payload: { action: "opened" } },
+      { id: "shared-push", type: "PushEvent", payload: {} },
+    ]],
+    [fastRepo, [{ id: "fast-push", type: "PushEvent", payload: {} }]],
+    [slowRepo, [{ id: "slow-push", type: "PushEvent", payload: {} }]],
+  ]);
+  const requested: string[] = [];
+  const ticked: string[] = [];
+  const published: [channel: string, content: string][] = [];
+  const signal = AbortSignal.timeout(10_000);
+  const createdAt = new Date().toISOString();
+  let baseline = true;
+  let now = 0;
+  let activeChannel: string | undefined;
+  const fetcher: typeof fetch = async (input) => {
+    assert.ok(typeof input === "string");
+    const repo = new URL(input).pathname.split("/").slice(2, 4).join("/");
+    const repoEvents = events.get(repo);
+    assert.ok(repoEvents, `unexpected repository ${repo}`);
+    requested.push(repo);
+    return Response.json(baseline ? [] : repoEvents.map((event) => ({ ...event, created_at: createdAt })));
+  };
+  const channels = [...routes].map(([channelId, route]) => {
+    const feed = openProjectFeed({
+      statePath: route.feedStatePath, channelId, repos: route.repos, announcementTypes: route.announcementTypes,
+      summarize: async ({ events }) => events.map(({ id }) => id).join(","),
+      publish: async ({ content }) => published.push([channelId, content]),
+      onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
+    });
+    return {
+      channelId, repos: route.repos, pollIntervalSeconds: route.pollIntervalSeconds, nextAt: 0,
+      openFeed: () => assert.fail("should keep the open feed"),
+      feed: {
+        close: feed.close,
+        async tick(snapshot: ProjectSnapshot, signal: AbortSignal) {
+          assert.equal(activeChannel, undefined);
+          activeChannel = channelId;
+          ticked.push(channelId);
+          await feed.tick(snapshot, signal);
+          now += 1_000;
+          activeChannel = undefined;
+        },
+      },
+    };
+  });
+  async function pollAt(timestamp: number) {
+    now = timestamp;
+    requested.length = 0;
+    ticked.length = 0;
+    const delayMs = await pollProjectChannels(channels, {
+      signal, now: () => now,
+      fetchActivity: (repos, signal) => fetchProjectActivity(repos, { signal, limit: 100, fetcher }),
+      onOpenError: (_channelId, error) => assert.ifError(error),
+      onFetchError: assert.ifError, onTickError: assert.ifError,
+    });
+    return { requested: [...requested], ticked: [...ticked], delayMs };
+  }
+
+  try {
+    const allRepos = [shared, fastRepo, slowRepo];
+    assert.deepEqual(await pollAt(0), { requested: allRepos, ticked: [fast, slow], delayMs: 0 });
+    assert.deepEqual(published, []);
+    baseline = false;
+    assert.deepEqual(await pollAt(60_000), { requested: [], ticked: [], delayMs: 1_000 });
+    assert.deepEqual(await pollAt(61_000), { requested: [shared, fastRepo], ticked: [fast], delayMs: 0 });
+    assert.deepEqual(published, [[fast, "shared-push"], [fast, "fast-push"]]);
+    assert.deepEqual(await pollAt(91_000), { requested: [], ticked: [], delayMs: 1_000 });
+    assert.deepEqual(await pollAt(92_000), { requested: [shared, slowRepo], ticked: [slow], delayMs: 0 });
+    assert.deepEqual(await pollAt(122_000), { requested: [shared, fastRepo], ticked: [fast], delayMs: 0 });
+    const firstAnnouncements = [
+      [fast, "shared-push"], [fast, "fast-push"], [slow, "shared-push,shared-issue"], [slow, "slow-push"],
+    ];
+    assert.deepEqual(published, firstAnnouncements);
+
+    events.get(fastRepo)?.unshift({ id: "fast-next", type: "PushEvent", payload: {} });
+    events.get(slowRepo)?.unshift({ id: "slow-next", type: "PushEvent", payload: {} });
+    assert.deepEqual(await pollAt(183_000), { requested: allRepos, ticked: [fast, slow], delayMs: 0 });
+    assert.deepEqual(published, [...firstAnnouncements, [fast, "fast-next"], [slow, "slow-next"]]);
+  } finally {
+    for (const { feed } of channels) feed.close();
+  }
+});
+
+test("a rejected send stays queued during a pause and is filtered when the subscription narrows", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-filter-queue-"));
   const agentPath = join(directory, "agent.sqlite3");
   const statePath = join(directory, "feed.sqlite3");
@@ -364,27 +862,42 @@ test("narrowing a subscription removes excluded queued events and regenerates mi
     ] },
     { repo: pushOnly, events: [{ id: "only-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${pushOnly}` }] },
   ] };
-  const failures: string[] = [];
-  const attempts: { content: string; nonce: string }[] = [];
-  const options = { statePath, channelId: "channel", repos: [repo, pushOnly], onError: (name: string) => failures.push(name) };
+  const attempts: string[] = [];
+  const errors: string[] = [];
+  const options = {
+    statePath, channelId: "channel", repos: [repo, pushOnly],
+    onError: (repo: string, reason: string) => assert.fail(`${repo}: ${reason}`),
+  };
   try {
     await withAgent(agentPath, [fauxAssistantMessage([fauxText("old mixed summary")]), fauxAssistantMessage([fauxText("old push summary")])], async (agent) => {
       const feed = openProjectFeed({
         ...options,
         summarize: agent.summarize,
-        publish: async (message) => {
-          attempts.push(message);
-          throw new Error("Discord send failed");
-        },
+        publish: async () => { throw new AnnouncementRejected(new Error("missing permission")); },
+        onError: (repo) => errors.push(repo),
       });
       try {
         await feed.tick(baseline, signal);
         await feed.tick(snapshot, signal);
+        assert.equal(feed.hasUnconfirmedSends(), false);
       } finally {
         feed.close();
       }
     });
-    assert.deepEqual(failures, [repo, pushOnly]);
+    assert.deepEqual(errors, [repo, pushOnly]);
+
+    const paused = openProjectFeed({
+      ...options, announcementTypes: [],
+      summarize: async () => assert.fail("a paused batch should keep its summary"),
+      publish: async () => assert.fail("a paused, definitively rejected batch should not send"),
+    });
+    try {
+      await paused.tick(snapshot, signal);
+      using store = new DatabaseSync(statePath, { readOnly: true });
+      assert.deepEqual(store.prepare("SELECT content FROM pending_announcements ORDER BY rowid").all().map(({ content }) => content), ["old mixed summary", "old push summary"]);
+    } finally {
+      paused.close();
+    }
 
     await withAgent(agentPath, [(context) => {
       const messages = JSON.stringify(context.messages);
@@ -394,7 +907,7 @@ test("narrowing a subscription removes excluded queued events and regenerates mi
     }], async (agent) => {
       const feed = openProjectFeed({
         ...options, announcementTypes: ["IssuesEvent"], summarize: agent.summarize,
-        publish: async (message) => attempts.push(message),
+        publish: async ({ content }) => attempts.push(content),
       });
       try {
         await feed.tick(snapshot, signal);
@@ -405,22 +918,20 @@ test("narrowing a subscription removes excluded queued events and regenerates mi
     const restored = openProjectFeed({
       ...options,
       summarize: async () => assert.fail("previously seen events should stay seen"),
-      publish: async (message) => attempts.push(message),
+      publish: async ({ content }) => attempts.push(content),
     });
     try {
       await restored.tick(snapshot, signal);
     } finally {
       restored.close();
     }
-    assert.deepEqual(failures, [repo, pushOnly]);
-    assert.deepEqual(attempts.map(({ content }) => content), ["old mixed summary", "old push summary", "only issue summary"]);
-    assert.notEqual(attempts[0].nonce, attempts[2].nonce);
+    assert.deepEqual(attempts, ["only issue summary"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
-test("broadcasts skip old GitHub events and discard an expired part of a batch on retry", async () => {
+test("broadcasts skip old GitHub events and remove the expired part of an unsent batch", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-age-"));
   const statePath = join(directory, "feed.sqlite3");
   const repo = "owner/project";
@@ -445,30 +956,44 @@ test("broadcasts skip old GitHub events and discard an expired part of a batch o
     onError: (_repo: string, reason: string) => errors.push(reason),
   };
   try {
+    const shutdown = new AbortController();
     const first = openProjectFeed({
       ...options,
-      publish: async ({ content }) => {
-        attempts.push(content);
-        throw new Error("Discord send failed");
+      summarize: async (request) => {
+        const content = await options.summarize(request);
+        shutdown.abort();
+        return content;
       },
+      publish: async () => assert.fail("shutdown should prevent the first send"),
     });
     try {
       await first.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
-      await first.tick(snapshot, signal);
+      await assert.rejects(first.tick(snapshot, shutdown.signal), { name: "AbortError" });
     } finally {
       first.close();
     }
+    const later = { ...snapshot, fetchedAt: "2026-01-02T00:20:00Z" };
+    const paused = openProjectFeed({
+      ...options, maxEventAgeMinutes: 30, announcementTypes: [],
+      publish: async () => assert.fail("an unsent batch should stay paused"),
+    });
+    try {
+      await paused.tick(later, signal);
+      using store = new DatabaseSync(statePath, { readOnly: true });
+      assert.equal(store.prepare("SELECT content FROM pending_announcements").get()?.content, "at-original-cutoff,recent");
+    } finally {
+      paused.close();
+    }
     const retry = openProjectFeed({ ...options, maxEventAgeMinutes: 30, publish: async ({ content }) => attempts.push(content) });
     try {
-      const later = { ...snapshot, fetchedAt: "2026-01-02T00:20:00Z" };
       await retry.tick(later, signal);
       await retry.tick(later, signal);
     } finally {
       retry.close();
     }
     assert.deepEqual(requests, [["at-original-cutoff", "recent"], ["recent"]]);
-    assert.deepEqual(attempts, ["at-original-cutoff,recent", "recent"]);
-    assert.deepEqual(errors, ["Error"]);
+    assert.deepEqual(attempts, ["recent"]);
+    assert.deepEqual(errors, []);
     const store = new DatabaseSync(statePath, { readOnly: true });
     try {
       assert.equal(store.prepare("SELECT count(*) AS total FROM seen").get()?.total, 4);

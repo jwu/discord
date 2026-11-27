@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import type { ProjectEvent, ProjectSnapshot, SummarizeRequest } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
-type PendingAnnouncement = { id: string; repo: string; events: string; content: string | null; attempt: number };
+type PendingAnnouncement = { id: string; repo: string; events: string; content: string | null; attempt: number; sending: number };
+type AnnouncementSettlement = { repo: string; rejectedAttempt?: symbol };
 
 type FeedOptions = {
   statePath: string;
@@ -12,11 +14,19 @@ type FeedOptions = {
   announcementTypes?: readonly ProjectEvent["type"][];
   maxEventAgeMinutes?: number;
   summarize: (request: SummarizeRequest) => Promise<string | null>;
-  publish: (message: { content: string; nonce: string }) => Promise<unknown>;
+  publish: (message: { content: string; nonce: string }, signal: AbortSignal) => Promise<unknown>;
+  publishTimeoutMs?: number;
   onError: (repo: string, reason: string) => void;
 };
 
 const batchSize = 8;
+
+export class AnnouncementRejected extends Error {
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+    this.name = cause.name;
+  }
+}
 
 function shouldAnnounce(event: ProjectEvent) {
   switch (event.type) {
@@ -36,31 +46,103 @@ function shouldAnnounce(event: ProjectEvent) {
   }
 }
 
-export function openProjectFeed({ statePath, channelId, repos, announcementTypes, maxEventAgeMinutes = 60, summarize, publish, onError }: FeedOptions) {
+export function openProjectFeed(options: FeedOptions) {
+  const db = new DatabaseSync(options.statePath);
+  try {
+    db.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS repositories (name TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS pending_announcements (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        events TEXT NOT NULL,
+        content TEXT,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        sending INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    if (!db.prepare("PRAGMA table_info(pending_announcements)").all().some(({ name }) => name === "sending")) {
+      // A saved legacy summary may already have been sent.
+      db.exec(`
+        ALTER TABLE pending_announcements ADD COLUMN sending INTEGER NOT NULL DEFAULT 0;
+        UPDATE pending_announcements SET sending = 1 WHERE content IS NOT NULL;
+      `);
+    }
+    db.exec("COMMIT");
+    return createProjectFeed(db, options);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTypes, maxEventAgeMinutes = 60, summarize, publish, publishTimeoutMs = 30_000, onError }: FeedOptions) {
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementTypes ?? defaultAnnouncementTypes);
-  const db = new DatabaseSync(statePath);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS repositories (name TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS pending_announcements (
-      id TEXT PRIMARY KEY,
-      channel_id TEXT NOT NULL,
-      repo TEXT NOT NULL,
-      events TEXT NOT NULL,
-      content TEXT,
-      attempt INTEGER NOT NULL DEFAULT 0
-    );
-  `);
   const knownRepo = db.prepare("SELECT 1 FROM repositories WHERE name = ?");
   const addRepo = db.prepare("INSERT INTO repositories VALUES (?)");
   const recordEvent = db.prepare("INSERT OR IGNORE INTO seen VALUES (?)");
   const enqueue = db.prepare("INSERT INTO pending_announcements (id, channel_id, repo, events) VALUES (?, ?, ?, ?)");
-  const listPending = db.prepare("SELECT id, repo, events, content, attempt FROM pending_announcements WHERE channel_id = ? ORDER BY rowid");
+  const listPending = db.prepare("SELECT id FROM pending_announcements WHERE channel_id = ? ORDER BY rowid");
+  const getPending = db.prepare("SELECT id, repo, events, content, attempt, sending FROM pending_announcements WHERE id = ?");
+  const unconfirmedRepos = db.prepare("SELECT DISTINCT repo FROM pending_announcements WHERE channel_id = ? AND sending = 1");
   const saveContent = db.prepare("UPDATE pending_announcements SET content = ? WHERE id = ?");
+  const setSending = db.prepare("UPDATE pending_announcements SET sending = ? WHERE id = ?");
   const narrowPending = db.prepare("UPDATE pending_announcements SET id = ?, events = ?, content = NULL, attempt = 0 WHERE id = ?");
   const incrementAttempt = db.prepare("UPDATE pending_announcements SET attempt = attempt + 1 WHERE id = ?");
   const delivered = db.prepare("DELETE FROM pending_announcements WHERE id = ?");
+  const latestSends = new Map<string, symbol>();
+  const pendingSettlements = new Map<string, AnnouncementSettlement>();
+  let closed = false;
+
+  function persistSettlement(id: string, settlement: AnnouncementSettlement) {
+    const { repo, rejectedAttempt } = settlement;
+    if (rejectedAttempt && latestSends.get(id) !== rejectedAttempt) {
+      pendingSettlements.delete(id);
+      return;
+    }
+    try {
+      if (rejectedAttempt) setSending.run(0, id);
+      else delivered.run(id);
+    } catch (error) {
+      pendingSettlements.set(id, settlement);
+      onError(repo, `保存 Discord 发送结果失败 (${String(error)})`);
+      return;
+    }
+    pendingSettlements.delete(id);
+    if (rejectedAttempt) latestSends.delete(id);
+  }
+
+  async function sendAnnouncement(id: string, content: string, previouslyUnconfirmed: boolean, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const sendSignal = AbortSignal.any([signal, AbortSignal.timeout(publishTimeoutMs)]);
+    const aborted = Promise.withResolvers<never>();
+    using listener = addAbortListener(sendSignal, () => aborted.reject(sendSignal.reason));
+    const attempt = Symbol();
+    // Settle the database even if the REST promise finishes after the caller stops waiting.
+    const sending = (async () => {
+      // An earlier send may have settled since this tick read the queue.
+      if (pendingSettlements.has(id)) return;
+      const row = getPending.get(id) as PendingAnnouncement | undefined;
+      if (!row || !setSending.run(1, id).changes) return;
+      latestSends.set(id, attempt);
+      try {
+        await publish({ content, nonce: id.slice(0, 24) }, sendSignal);
+      } catch (error) {
+        if (!closed && !previouslyUnconfirmed && !row.sending && !pendingSettlements.has(id)
+          && error instanceof AnnouncementRejected && latestSends.get(id) === attempt) {
+          persistSettlement(id, { repo: row.repo, rejectedAttempt: attempt });
+        }
+        throw error;
+      } finally {
+        if (latestSends.get(id) === attempt && pendingSettlements.get(id)?.rejectedAttempt !== attempt) latestSends.delete(id);
+      }
+      if (!closed) persistSettlement(id, { repo: row.repo });
+    })();
+    await Promise.race([aborted.promise, sending]);
+  }
 
   function acceptsEvent(event: ProjectEvent, oldestEventAt: number) {
     return Date.parse(event.at ?? "") >= oldestEventAt
@@ -97,6 +179,7 @@ export function openProjectFeed({ statePath, channelId, repos, announcementTypes
   return {
     async tick(snapshot: ProjectSnapshot, signal: AbortSignal) {
       signal.throwIfAborted();
+      for (const [id, settlement] of pendingSettlements) persistSettlement(id, settlement);
       const oldestEventAt = Date.parse(snapshot.fetchedAt) - maxEventAgeMinutes * 60_000;
       if (!Number.isFinite(oldestEventAt)) throw new Error("GitHub 快照时间无效");
       for (const activity of snapshot.repositories) {
@@ -105,18 +188,24 @@ export function openProjectFeed({ statePath, channelId, repos, announcementTypes
         else ingest(activity.repo, activity.events, oldestEventAt);
       }
       const blockedRepos = new Set<string>();
-      const pending = listPending.all(channelId) as PendingAnnouncement[];
-      for (const row of pending) {
+      for (const { id: pendingId } of listPending.all(channelId)) {
         signal.throwIfAborted();
-        if (!subscribedRepos.has(row.repo) || blockedRepos.has(row.repo)) continue;
+        const row = getPending.get(pendingId) as PendingAnnouncement | undefined;
+        if (!row || pendingSettlements.has(row.id) || !subscribedRepos.has(row.repo)) continue;
         try {
           let { id, content, attempt } = row;
           const queuedEvents = JSON.parse(row.events) as ProjectEvent[];
-          const events = queuedEvents.filter((event) => acceptsEvent(event, oldestEventAt));
+          if (!row.sending && !includedTypes.size) {
+            if (!queuedEvents.some((event) => Date.parse(event.at ?? "") >= oldestEventAt)) delivered.run(id);
+            continue;
+          }
+          const events = row.sending ? queuedEvents : queuedEvents.filter((event) => acceptsEvent(event, oldestEventAt));
           if (!events.length) {
             delivered.run(id);
             continue;
           }
+          // Unconfirmed batches keep their retry window when another batch fails.
+          if (!row.sending && blockedRepos.has(row.repo)) continue;
           if (events.length !== queuedEvents.length) {
             const filteredId = announcementId(row.repo, events);
             narrowPending.run(filteredId, JSON.stringify(events), id);
@@ -138,16 +227,22 @@ export function openProjectFeed({ statePath, channelId, repos, announcementTypes
             }
             saveContent.run(content, id);
           }
-          signal.throwIfAborted();
-          await publish({ content, nonce: id.slice(0, 24) });
-          delivered.run(id);
+          await sendAnnouncement(id, content, Boolean(row.sending), signal);
         } catch (error) {
           if (signal.aborted) throw error;
-          blockedRepos.add(row.repo);
+          if (row.sending || !(error instanceof AnnouncementRejected)) blockedRepos.add(row.repo);
           onError(row.repo, error instanceof Error ? error.name : "Unknown error");
         }
       }
     },
-    close: () => db.close(),
+    hasUnconfirmedSends() {
+      return pendingSettlements.size > 0 || unconfirmedRepos.all(channelId).some(({ repo }) => subscribedRepos.has(String(repo)));
+    },
+    close() {
+      db.close();
+      closed = true;
+      latestSends.clear();
+      pendingSettlements.clear();
+    },
   };
 }

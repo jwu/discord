@@ -52,6 +52,8 @@ podman tag "$release_image" localhost/discord-project-bot:local
 
 Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。问答库继续使用原路径。
 
+频道可在订阅对象中用 `pollIntervalSeconds` 覆盖全局 `POLL_INTERVAL_SECONDS`，更新配置后重启 Bot 即可应用。[频道订阅配置](../README.md#频道订阅)
+
 ### 迁移已有播报库
 
 首次从共享播报库切换到按频道存库时，在完成 Release 检查、构建和预热后，按下面的步骤迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。
@@ -88,6 +90,12 @@ journalctl --user -u discord-bot.service -f
 ```
 
 Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需登录即可启动，需要该用户的 systemd linger，以及 Magpie 和代理也随主机启动。已部署的正式版本可以单独更新运行配置，从仓库根目录运行 `install -m 0600 ./settings.json ~/.config/discord-bot/settings.json`，再重启 Bot。此操作沿用当前正式版本的镜像。
+
+### 关闭与播报重试
+
+Bot 收到停止信号后会中止轮询和正在进行的问答处理，关闭 SQLite 后退出。若清理超过 10 秒，进程会强制退出。
+
+结果未知的批次会保留原 nonce，并优先在 60 秒后的频道轮询中重试，即使该频道暂停了新播报。Discord 仅在最近几分钟内按 nonce 去重。停机、限流或上游请求延迟导致重试超出该窗口时，已受理的播报可能重复。服务重启时不会查询 Discord 历史来对账。
 
 ## 验收
 

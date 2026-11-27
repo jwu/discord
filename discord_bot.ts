@@ -1,11 +1,13 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import { ConversationBusy } from "@earendil-works/pi-durable";
 import { Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type SendableChannels } from "discord.js";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
+import { exitAfterCleanup } from "./bot_shutdown.ts";
+import { createAnnouncementPublisher } from "./discord_publish.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
+import { runProjectPoll } from "./project_poll.ts";
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "Unknown error";
@@ -21,17 +23,17 @@ function required(env: NodeJS.ProcessEnv, name: string) {
   return value;
 }
 
+function reportStartupError(error: unknown) {
+  console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord Bot 启动失败 (${errorName(error)})`);
+  process.exitCode = 1;
+}
+
 async function main() {
   const { env, channelRepos } = readBotSettings(process.argv[2]);
   const token = required(env, "DISCORD_BOT_TOKEN");
   const guildId = required(env, "DISCORD_GUILD_ID");
   if (!/^\d{17,20}$/.test(guildId)) throw new Error("DISCORD_GUILD_ID 必须是 Discord ID");
   const subscriptions = projectChannels(env, channelRepos);
-  const pollRepos = [...new Set([...subscriptions.values()].flatMap(({ repos }) => repos))];
-  const interval = Number(env.POLL_INTERVAL_SECONDS || "300");
-  if (!Number.isInteger(interval) || interval < 60 || interval > 2_147_483) {
-    throw new Error("POLL_INTERVAL_SECONDS 必须是 60 到 2147483 之间的整数");
-  }
   const announcementMaxAgeMinutes = env.ANNOUNCEMENT_MAX_AGE_MINUTES ? Number(env.ANNOUNCEMENT_MAX_AGE_MINUTES) : undefined;
   if (announcementMaxAgeMinutes !== undefined && (!Number.isSafeInteger(announcementMaxAgeMinutes) || announcementMaxAgeMinutes < 1)) {
     throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
@@ -44,10 +46,11 @@ async function main() {
     statePath: env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3",
   });
   const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
+  const publishAnnouncement = createAnnouncementPublisher(client.rest);
   const pending = new Set<string>();
+  const activeAsks = new Set<ReturnType<typeof agent.ask>>();
   const shutdown = new AbortController();
   let pollTask: Promise<void> | undefined;
-  let closing: Promise<void> | undefined;
 
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number) {
     return fetchProjectActivity(repos, {
@@ -59,7 +62,7 @@ async function main() {
 
   client.on(Events.Error, (error) => console.error(`Discord 客户端错误 (${error.name})`));
   client.on(Events.InteractionCreate, (interaction) => {
-    if (!interaction.isChatInputCommand() || interaction.commandName !== "ask" || interaction.guildId !== guildId) return;
+    if (shutdown.signal.aborted || !interaction.isChatInputCommand() || interaction.commandName !== "ask" || interaction.guildId !== guildId) return;
     void replyToQuestion(interaction).catch((error: unknown) => console.error(`Discord 回复失败 (${errorName(error)})`));
   });
 
@@ -82,14 +85,18 @@ async function main() {
     pending.add(sessionKey);
     try {
       await interaction.deferReply();
+      if (shutdown.signal.aborted) return;
       const deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(90_000)]);
       const snapshot = await fetchActivity(subscription.repos, deadline, 30);
+      if (shutdown.signal.aborted) return;
       let content: string;
       if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
         content = "暂时无法获取 GitHub 项目动态，请稍后再试。";
       } else {
         try {
-          const answer = await agent.ask({ sessionKey, requestId: interaction.id, question, snapshot, signal: deadline });
+          const task = agent.ask({ sessionKey, requestId: interaction.id, question, snapshot, signal: deadline });
+          activeAsks.add(task);
+          const answer = await task.finally(() => activeAsks.delete(task));
           content = discordText(answer || "暂时无法生成回答，请稍后再试。");
         } catch (error) {
           if (deadline.aborted || error instanceof ConversationBusy) {
@@ -100,13 +107,14 @@ async function main() {
           }
         }
       }
-      await interaction.editReply(content);
+      if (!shutdown.signal.aborted) await interaction.editReply(content);
     } finally {
       pending.delete(sessionKey);
     }
   }
 
   client.once(Events.ClientReady, async (ready) => {
+    if (shutdown.signal.aborted) return;
     try {
       const command = new SlashCommandBuilder()
         .setName("ask")
@@ -119,6 +127,7 @@ async function main() {
         }
         return { channel, subscription };
       }));
+      if (shutdown.signal.aborted) return;
       await ready.application.commands.create(command.toJSON(), guildId);
       if (shutdown.signal.aborted) return;
       pollTask = pollActivity(channels).catch((error: unknown) => {
@@ -128,76 +137,62 @@ async function main() {
       });
       console.log(`已在服务器 ${guildId} 注册 /ask，播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
     } catch (error) {
+      if (shutdown.signal.aborted) return;
       console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);
       process.exitCode = 1;
-      await close();
+      stop();
     }
   });
 
-  async function pollActivity(channels: readonly { channel: SendableChannels; subscription: ProjectChannel }[]) {
-    const signal = shutdown.signal;
-    const feeds: ReturnType<typeof openProjectFeed>[] = [];
-    try {
-      for (const { channel, subscription } of channels) {
-        feeds.push(openProjectFeed({
-          statePath: subscription.feedStatePath,
-          channelId: channel.id,
-          repos: subscription.repos,
-          announcementTypes: subscription.announcementTypes,
-          maxEventAgeMinutes: announcementMaxAgeMinutes,
-          summarize: agent.summarize,
-          publish: ({ content, nonce }) => channel.send({ content: discordText(content), nonce, enforceNonce: true }),
-          onError: (repo, reason) => console.error(`频道 ${channel.id} 的 ${repo} 播报暂未完成 (${reason})`),
-        }));
-      }
-      while (!signal.aborted) {
-        try {
-          const snapshot = await fetchActivity(pollRepos, signal, 100);
-          for (const feed of feeds) {
-            await feed.tick(snapshot, signal).catch((error: unknown) => {
-              signal.throwIfAborted();
-              console.error(`GitHub 播报处理失败 (${errorName(error)})`);
-            });
-          }
-        } catch (error) {
-          if (!signal.aborted) console.error(`GitHub 轮询失败 (${errorName(error)})`);
-        }
-        await sleep(interval * 1000, undefined, { signal });
-      }
-    } catch (error) {
-      if (!signal.aborted) throw error;
-    } finally {
-      for (const feed of feeds) feed.close();
-    }
-  }
-
-  function close() {
-    closing ??= (async () => {
-      shutdown.abort();
-      client.destroy();
-      try {
-        await pollTask;
-      } finally {
-        await agent.close();
-      }
-    })();
-    return closing;
+  function pollActivity(channels: readonly { channel: SendableChannels; subscription: ProjectChannel }[]) {
+    return runProjectPoll(channels.map(({ channel, subscription }) => ({
+      channelId: channel.id,
+      repos: subscription.repos,
+      pollIntervalSeconds: subscription.pollIntervalSeconds,
+      openFeed: () => openProjectFeed({
+        statePath: subscription.feedStatePath,
+        channelId: channel.id,
+        repos: subscription.repos,
+        announcementTypes: subscription.announcementTypes,
+        maxEventAgeMinutes: announcementMaxAgeMinutes,
+        summarize: agent.summarize,
+        publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
+        onError: (repo, reason) => console.error(`频道 ${channel.id} 的 ${repo} 播报暂未完成 (${reason})`),
+      }),
+    })), {
+      signal: shutdown.signal,
+      fetchActivity: (repos, signal) => fetchActivity(repos, signal, 100),
+      onOpenError: (channelId, error) => console.error(`频道 ${channelId} 无法打开播报状态 (${String(error)})`),
+      onFetchError: (error) => console.error(`GitHub 轮询失败 (${errorName(error)})`),
+      onTickError: (error) => console.error(`GitHub 播报处理失败 (${errorName(error)})`),
+    });
   }
 
   function stop() {
-    void close().catch(() => { process.exitCode = 1; });
+    if (shutdown.signal.aborted) return;
+    void exitAfterCleanup(async () => {
+      shutdown.abort();
+      const results = await Promise.allSettled([
+        client.destroy(),
+        (async () => {
+          await Promise.allSettled([pollTask, ...activeAsks]);
+          await agent.close();
+        })(),
+      ]);
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    });
   }
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
   try {
     await client.login(token);
   } catch (error) {
-    await close();
-    throw error;
+    if (shutdown.signal.aborted) return;
+    reportStartupError(error);
+    stop();
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord Bot 启动失败 (${errorName(error)})`);
-  process.exitCode = 1;
-});
+main().catch(reportStartupError);
