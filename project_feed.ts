@@ -5,6 +5,7 @@ import type { ProjectEvent, ProjectSnapshot, SummarizeRequest } from "./project_
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
 type PendingAnnouncement = { id: string; repo: string; events: string; content: string | null; attempt: number; sending: number };
+type AnnouncementSettlement = { repo: string; rejectedAttempt?: symbol };
 
 type FeedOptions = {
   statePath: string;
@@ -93,7 +94,26 @@ function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTyp
   const incrementAttempt = db.prepare("UPDATE pending_announcements SET attempt = attempt + 1 WHERE id = ?");
   const delivered = db.prepare("DELETE FROM pending_announcements WHERE id = ?");
   const latestSends = new Map<string, symbol>();
+  const pendingSettlements = new Map<string, AnnouncementSettlement>();
   let closed = false;
+
+  function persistSettlement(id: string, settlement: AnnouncementSettlement) {
+    const { repo, rejectedAttempt } = settlement;
+    if (rejectedAttempt && latestSends.get(id) !== rejectedAttempt) {
+      pendingSettlements.delete(id);
+      return;
+    }
+    try {
+      if (rejectedAttempt) setSending.run(0, id);
+      else delivered.run(id);
+    } catch (error) {
+      pendingSettlements.set(id, settlement);
+      onError(repo, `保存 Discord 发送结果失败 (${String(error)})`);
+      return;
+    }
+    pendingSettlements.delete(id);
+    if (rejectedAttempt) latestSends.delete(id);
+  }
 
   async function sendAnnouncement(id: string, content: string, previouslyUnconfirmed: boolean, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -103,20 +123,23 @@ function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTyp
     const attempt = Symbol();
     // Settle the database even if the REST promise finishes after the caller stops waiting.
     const sending = (async () => {
-      // An earlier send may have confirmed delivery since this tick read the queue.
-      if (!setSending.run(1, id).changes) return;
+      // An earlier send may have settled since this tick read the queue.
+      if (pendingSettlements.has(id)) return;
+      const row = getPending.get(id) as PendingAnnouncement | undefined;
+      if (!row || !setSending.run(1, id).changes) return;
       latestSends.set(id, attempt);
       try {
         await publish({ content, nonce: id.slice(0, 24) }, sendSignal);
-        if (!closed) delivered.run(id);
       } catch (error) {
-        if (!closed && !previouslyUnconfirmed && latestSends.get(id) === attempt && error instanceof AnnouncementRejected) {
-          setSending.run(0, id);
+        if (!closed && !previouslyUnconfirmed && !row.sending && !pendingSettlements.has(id)
+          && error instanceof AnnouncementRejected && latestSends.get(id) === attempt) {
+          persistSettlement(id, { repo: row.repo, rejectedAttempt: attempt });
         }
         throw error;
       } finally {
-        if (latestSends.get(id) === attempt) latestSends.delete(id);
+        if (latestSends.get(id) === attempt && pendingSettlements.get(id)?.rejectedAttempt !== attempt) latestSends.delete(id);
       }
+      if (!closed) persistSettlement(id, { repo: row.repo });
     })();
     await Promise.race([aborted.promise, sending]);
   }
@@ -156,6 +179,7 @@ function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTyp
   return {
     async tick(snapshot: ProjectSnapshot, signal: AbortSignal) {
       signal.throwIfAborted();
+      for (const [id, settlement] of pendingSettlements) persistSettlement(id, settlement);
       const oldestEventAt = Date.parse(snapshot.fetchedAt) - maxEventAgeMinutes * 60_000;
       if (!Number.isFinite(oldestEventAt)) throw new Error("GitHub 快照时间无效");
       for (const activity of snapshot.repositories) {
@@ -167,7 +191,7 @@ function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTyp
       for (const { id: pendingId } of listPending.all(channelId)) {
         signal.throwIfAborted();
         const row = getPending.get(pendingId) as PendingAnnouncement | undefined;
-        if (!row || !subscribedRepos.has(row.repo)) continue;
+        if (!row || pendingSettlements.has(row.id) || !subscribedRepos.has(row.repo)) continue;
         try {
           let { id, content, attempt } = row;
           const queuedEvents = JSON.parse(row.events) as ProjectEvent[];
@@ -212,12 +236,13 @@ function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTyp
       }
     },
     hasUnconfirmedSends() {
-      return unconfirmedRepos.all(channelId).some(({ repo }) => subscribedRepos.has(String(repo)));
+      return pendingSettlements.size > 0 || unconfirmedRepos.all(channelId).some(({ repo }) => subscribedRepos.has(String(repo)));
     },
     close() {
       db.close();
       closed = true;
       latestSends.clear();
+      pendingSettlements.clear();
     },
   };
 }

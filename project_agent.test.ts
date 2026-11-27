@@ -370,7 +370,7 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
     assert.deepEqual(projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).get(extra)?.announcementTypes, []);
   }
   for (const events of [["commits"], "push", null, { issues: true }]) {
-    assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 必须是数组/);
+    assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 允许数组或空对象/);
   }
   const narrowed = projectChannels({
     ...env,

@@ -74,7 +74,7 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
         const names = events && typeof events === "object" && Object.keys(events).length === 0 ? [] : events;
         if (!Array.isArray(names) || !names.every((name): name is keyof typeof announcementEventTypes =>
           typeof name === "string" && Object.hasOwn(announcementEventTypes, name))) {
-          throw new Error(`${setting} 中频道 ${id} 的 events 必须是数组，支持 ${Object.keys(announcementEventTypes).join(", ")}`);
+          throw new Error(`${setting} 中频道 ${id} 的 events 允许数组或空对象，支持 ${Object.keys(announcementEventTypes).join(", ")}`);
         }
         const types = [...new Set(names.map((name) => announcementEventTypes[name]))];
         if (types.length !== defaultAnnouncementTypes.length || defaultAnnouncementTypes.some((type) => !types.includes(type))) {

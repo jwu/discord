@@ -12,7 +12,7 @@ import { DiscordAPIError, REST } from "discord.js";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { ProjectEvent, ProjectSnapshot } from "./project_agent.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
-import { runProjectPoll } from "./project_poll.ts";
+import { pollProjectChannels, runProjectPoll } from "./project_poll.ts";
 
 const channelId = "123456789012345678";
 const repo = "owner/project";
@@ -28,16 +28,30 @@ function snapshot(events: ProjectEvent[], at = fetchedAt): ProjectSnapshot {
   return { fetchedAt: at, repositories: [{ repo, events }] };
 }
 
-test("Discord only classifies a final 4xx with no ambiguous REST retry as definitive", async () => {
+test("Discord only classifies a terminal 4xx with no ambiguous REST retry as definitive", async () => {
   const reset = Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
-  for (const attempts of [[400], [403], [404], [408], [500, 403], [reset, 403]] as const) {
+  const disconnected = new Error("disconnected without a response");
+  const cases: { attempts: (number | Error)[]; definitive: boolean; truncated?: boolean }[] = [
+    { attempts: [400], definitive: true },
+    { attempts: [403], definitive: true, truncated: true },
+    { attempts: [404], definitive: true },
+    { attempts: [408], definitive: false },
+    { attempts: [500, 403], definitive: false },
+    { attempts: [reset, 403], definitive: false },
+    { attempts: [500, 429, 403], definitive: false },
+    { attempts: [429, 403], definitive: true },
+    { attempts: [429, disconnected], definitive: false },
+  ];
+  for (const { attempts, definitive, truncated } of cases) {
     let calls = 0;
     const rest = new REST({
-      hashSweepInterval: 0, handlerSweepInterval: 0,
+      offset: 0, hashSweepInterval: 0, handlerSweepInterval: 0,
       makeRequest: async () => {
         const status = attempts[calls++];
         if (typeof status !== "number") throw status;
-        const response = Response.json({ code: 50013, message: "test failure" }, { status });
+        const response = new Response(truncated ? '{"code":' : '{"code":50013,"message":"test failure"}', {
+          status, headers: { "Content-Type": "application/json", "Retry-After": "0.001" },
+        });
         return {
           status, statusText: response.statusText, ok: response.ok, headers: response.headers,
           body: null, bodyUsed: false,
@@ -47,10 +61,14 @@ test("Discord only classifies a final 4xx with no ambiguous REST retry as defini
     }).setToken("test-token");
     const publish = createAnnouncementPublisher(rest);
     await assert.rejects(publish(channelId, { content: "summary", nonce: "nonce" }, signal), (error) => {
-      if (attempts.length === 1 && attempts[0] !== 408) {
-        return error instanceof AnnouncementRejected && error.cause instanceof DiscordAPIError;
-      }
-      return error instanceof DiscordAPIError;
+      const rejected = error instanceof AnnouncementRejected;
+      const cause = rejected ? error.cause : error;
+      assert.equal(rejected, definitive);
+      const last = attempts.at(-1);
+      if (truncated) assert.ok(cause instanceof SyntaxError);
+      else if (typeof last === "number") assert.ok(cause instanceof DiscordAPIError);
+      else assert.equal(cause, last);
+      return true;
     });
     assert.equal(calls, attempts.length);
   }
@@ -96,37 +114,114 @@ test("a definitively rejected head allows a newer batch through and still expire
 });
 
 for (const outcome of ["delivery", "definitive rejection"] as const) {
-  test(`a late ${outcome} settles the timed-out attempt while the feed is open`, { timeout: 2_000 }, async () => {
+  test(`a late ${outcome} survives a temporary SQLite write lock`, { timeout: 4_000 }, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "discord-feed-settlement-"));
+    const statePath = join(directory, "feed.sqlite3");
     const shutdown = new AbortController();
     const response = Promise.withResolvers<void>();
     const errors: string[] = [];
     let sent = 0;
     const feed = openProjectFeed({
-      statePath: ":memory:", channelId, repos: [repo], publishTimeoutMs: 10,
+      statePath, channelId, repos: [repo], publishTimeoutMs: 10,
       summarize: async () => "summary",
-      publish: () => { sent++; return response.promise; },
+      publish: async () => {
+        sent++;
+        if (sent === 1) return response.promise;
+        throw rejection;
+      },
       onError: (_repo, reason) => errors.push(reason),
     });
-    using watchdog = setTimeout(() => shutdown.abort(new Error("publish did not time out")), 1_000);
+    using watchdog = setTimeout(() => shutdown.abort(new Error("publish did not time out")), 3_000);
     try {
       await feed.tick(snapshot([]), shutdown.signal);
       await feed.tick(snapshot([push]), shutdown.signal);
       assert.equal(feed.hasUnconfirmedSends(), true);
       assert.deepEqual(errors, ["TimeoutError"]);
-      if (outcome === "delivery") response.resolve();
-      else response.reject(rejection);
-      await nextTurn();
+      using reader = new DatabaseSync(statePath, { readOnly: true });
+      reader.exec("BEGIN; SELECT id FROM pending_announcements;");
+      try {
+        if (outcome === "delivery") response.resolve();
+        else response.reject(rejection);
+        await nextTurn();
+        assert.match(errors[1], /保存 Discord 发送结果失败.*database is locked/);
+        assert.equal(feed.hasUnconfirmedSends(), true);
+        // An empty snapshot exercises send processing without a separate ingest write.
+        await feed.tick({ fetchedAt, repositories: [] }, shutdown.signal);
+        assert.equal(sent, 1);
+        assert.equal(reader.prepare("SELECT sending FROM pending_announcements").get()?.sending, 1);
+      } finally {
+        reader.exec("ROLLBACK");
+      }
+      await feed.tick({ fetchedAt, repositories: [] }, shutdown.signal);
+      assert.equal(sent, outcome === "delivery" ? 1 : 2);
       assert.equal(feed.hasUnconfirmedSends(), false);
-      // A definite rejection is eligible for expiry. A success was already deleted.
-      const next = outcome === "delivery" ? snapshot([push]) : snapshot([], "2026-01-02T00:00:00Z");
-      await feed.tick(next, shutdown.signal);
-      assert.equal(sent, 1);
-      assert.deepEqual(errors, ["TimeoutError"]);
+      const pending = reader.prepare("SELECT sending, content FROM pending_announcements").get();
+      if (outcome === "delivery") assert.equal(pending, undefined);
+      else assert.deepEqual({ ...pending }, { sending: 0, content: "summary" });
     } finally {
       feed.close();
+      await rm(directory, { recursive: true, force: true });
     }
   });
 }
+
+test("a late success settles an announcement after a newer POST has started", { timeout: 2_000 }, async () => {
+  const shutdown = new AbortController();
+  const first = Promise.withResolvers<void>();
+  const retry = Promise.withResolvers<void>();
+  const retryStarted = Promise.withResolvers<void>();
+  const sent: { content: string; nonce: string }[] = [];
+  const feed = openProjectFeed({
+    statePath: ":memory:", channelId, repos: [repo], publishTimeoutMs: 10,
+    summarize: async () => "summary",
+    publish: (message) => {
+      sent.push(message);
+      if (sent.length === 1) return first.promise;
+      retryStarted.resolve();
+      return retry.promise;
+    },
+    onError() {},
+  });
+  using watchdog = setTimeout(() => shutdown.abort(new Error("publish did not time out")), 1_000);
+  try {
+    await feed.tick(snapshot([]), shutdown.signal);
+    await feed.tick(snapshot([push]), shutdown.signal);
+    const tick = feed.tick(snapshot([push]), shutdown.signal);
+    await Promise.race([retryStarted.promise, tick]);
+    assert.equal(sent.length, 2);
+    first.resolve();
+    await nextTurn();
+    assert.equal(feed.hasUnconfirmedSends(), false);
+    retry.reject(rejection);
+    await tick;
+    await feed.tick(snapshot([push]), shutdown.signal);
+    assert.deepEqual(sent, [sent[0], sent[0]]);
+  } finally {
+    feed.close();
+  }
+});
+
+test("a failed tick keeps the short retry when an unconfirmed send exists or its state cannot be read", async () => {
+  const tickError = new Error("database is locked on write");
+  const queryError = new Error("database is locked on read");
+  const errors: unknown[] = [];
+  const channels = [() => true, () => { throw queryError; }, () => false].map((hasUnconfirmedSends, index) => ({
+    channelId: String(index), repos: [repo], pollIntervalSeconds: 2_147_483, nextAt: 0,
+    openFeed: () => ({
+      async tick() { throw tickError; },
+      close() {},
+      hasUnconfirmedSends,
+    }),
+  }));
+  await pollProjectChannels(channels, {
+    signal, now: () => 100, fetchActivity: async () => snapshot([]),
+    onOpenError: (_channelId, error) => assert.ifError(error),
+    onFetchError: assert.ifError,
+    onTickError: (error) => errors.push(error),
+  });
+  assert.deepEqual(channels.map(({ nextAt }) => nextAt), [60_100, 60_100, 2_147_483_100]);
+  assert.deepEqual(errors, [tickError, tickError, queryError, tickError]);
+});
 
 test("a paused channel retries an unknown send after 60 seconds, even after a definite rejection", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-retry-"));
