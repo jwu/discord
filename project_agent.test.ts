@@ -982,7 +982,7 @@ for (const overdue of [false, true]) test(`one tick shares its generation budget
 
   function wait({ batchId, attempt, signal }: Pick<SummarizeRequest, "batchId" | "attempt" | "signal">) {
     waited.push({ batchId, attempt, signal });
-    now += waited.length === 1 ? 60_000 : 30_000;
+    now += 30_000;
   }
   function summarize(request: Pick<SummarizeRequest, "batchId" | "attempt" | "signal">): Promise<string | null> {
     if (stage === "seed" && !seeded.some(({ batchId }) => batchId === request.batchId)) {
@@ -996,7 +996,7 @@ for (const overdue of [false, true]) test(`one tick shares its generation budget
     return Promise.reject(new DOMException("simulated wait", "TimeoutError"));
   }
   const feed = openProjectFeed({
-    statePath: ":memory:", channelId: "channel", repos: repoNames, now: () => now,
+    statePath: ":memory:", channelId: "channel", repos: repoNames, now: () => now, monotonicNow: () => now,
     announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
     summarize, summarizeDigest: summarize,
     inspectGeneration: async ({ batchId }) => {
@@ -1039,20 +1039,20 @@ for (const overdue of [false, true]) test(`one tick shares its generation budget
       signal, now: () => now, fetchActivity: async () => testSnapshot(),
       onOpenError: (_id, error) => assert.ifError(error), onFetchError: assert.ifError, onTickError: assert.ifError,
     });
-    assert.equal(followingChannelStarted - tickStart, 90_000);
+    assert.equal(followingChannelStarted - tickStart, 60_000);
     assert.equal(channels[0].nextAt, followingChannelStarted + 60_000);
-    assert.deepEqual(waited.map(({ batchId, attempt }) => ({ batchId, attempt })), seeded.slice(0, 2));
-    assert.equal(waited[0].signal, waited[1].signal);
+    assert.deepEqual(waited.map(({ batchId, attempt }) => ({ batchId, attempt })), [seeded[2], seeded[0]]);
+    assert.notEqual(waited[0].signal, waited[1].signal);
     const ids = seeded.map(({ batchId }) => batchId);
-    assert.deepEqual(inspections, overdue ? [...ids.slice(0, 2), ...ids] : ids);
+    assert.deepEqual(inspections, overdue ? [ids[2], ids[0], ...ids] : ids);
     assert.equal(feed.hasUnsettledGenerations(), true);
 
     stage = "retry";
     const retryAt = channels[0].nextAt;
     now = retryAt;
     await feed.tick(testSnapshot(), signal);
-    assert.equal(now - retryAt, 90_000);
-    assert.deepEqual(retryIds, ids);
+    assert.equal(now - retryAt, 60_000);
+    assert.deepEqual(retryIds, [ids[1], ids[2]]);
   } finally {
     feed.close();
   }
@@ -1076,7 +1076,7 @@ for (const overdue of [false, true]) test(`continuous immediate traffic gives an
   });
   const snapshot = (events: ProjectEvent[] = []): ProjectSnapshot => ({ fetchedAt: new Date(now).toISOString(), repositories: [{ repo, events }] });
   const feed = openProjectFeed({
-    statePath: ":memory:", channelId: "channel", repos: [repo], now: () => now,
+    statePath: ":memory:", channelId: "channel", repos: [repo], now: () => now, monotonicNow: () => now,
     announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
     summarize: async ({ events: [first] }) => {
       const { id } = first;
@@ -1159,7 +1159,7 @@ test("mixed recovery orders waits by age and a ready successor waits for its rep
   let digestId = "";
   const events = (id: string, type: ProjectEvent["type"]): ProjectEvent[] => [{ id, type, action: "opened", at: fetchedAt, url: `https://github.com/${repo}` }];
   const feed = openProjectFeed({
-    statePath, channelId: "channel", repos: [repo], now: () => now,
+    statePath, channelId: "channel", repos: [repo], now: () => now, monotonicNow: () => now,
     announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
     summarize: async ({ batchId, events: [event] }) => {
       if (stage === "seed") {
@@ -1167,13 +1167,17 @@ test("mixed recovery orders waits by age and a ready successor waits for its rep
         throw new DOMException("simulated wait", "TimeoutError");
       }
       waited.push(event.id);
+      if (stage === "budget" && event.id === "first") {
+        now += 30_000;
+        throw new DOMException("simulated wait", "TimeoutError");
+      }
       return event.id;
     },
     summarizeDigest: async ({ batchId }) => {
       digestId = batchId;
       if (stage === "budget") {
         waited.push("digest");
-        now += 90_000;
+        now += 30_000;
       }
       throw new DOMException("simulated wait", "TimeoutError");
     },
@@ -1196,18 +1200,259 @@ test("mixed recovery orders waits by age and a ready successor waits for its rep
     now = start + 120_000;
     stage = "budget";
     await feed.tick(snapshot(), signal);
-    assert.deepEqual(waited, ["second", "digest"]);
+    assert.deepEqual(waited, ["second", "digest", "first"]);
     assert.deepEqual(probed, [digestId, firstId]);
     assert.deepEqual(published, ["digest"]);
 
     stage = "finish";
     now += 60_000;
     await feed.tick(snapshot(), signal);
-    assert.deepEqual(waited, ["second", "digest", "first"]);
+    assert.deepEqual(waited, ["second", "digest", "first", "first"]);
     assert.deepEqual(published, ["digest", "first", "second"]);
   } finally {
     feed.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an overdue abort that never confirms leaves time for fresh work and rotates behind other overdue work", async ({ mock }) => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-rotation-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const signal = new AbortController().signal;
+  const stuckRepo = "owner/stuck";
+  const healthyRepo = "owner/healthy";
+  const otherRepos = ["owner/old-a", "owner/old-b"];
+  const repos = [stuckRepo, ...otherRepos, healthyRepo];
+  const published = new Map<string, number>();
+  const admitted = new Map<string, number>();
+  const abortRounds = new Map<string, number[]>();
+  const sourceByBatch = new Map<string, string>();
+  const finished = new Set<string>();
+  const timeout = () => new DOMException("simulated wait", "TimeoutError");
+  let stuckId = "";
+  let wall = Date.parse(fetchedAt);
+  let clock = 0;
+  let round = 0;
+  mock.method(console, "warn", () => {});
+  const snapshot = (repo?: string, id?: string, type: ProjectEvent["type"] = "PushEvent"): ProjectSnapshot => ({
+    fetchedAt: new Date(wall).toISOString(),
+    repositories: (repo ? [repo] : repos).map((name) => ({ repo: name, events: id ? [{
+      id, type, action: "opened", at: new Date(wall).toISOString(), url: `https://github.com/${name}`,
+    }] : [] })),
+  });
+  const options: Parameters<typeof openProjectFeed>[0] = {
+    statePath, channelId: "channel", repos, now: () => wall, monotonicNow: () => clock,
+    announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
+    summarize: async ({ repo, batchId, attempt, events: [event] }) => {
+      sourceByBatch.set(batchId, repo);
+      if (repo === stuckRepo) stuckId ||= batchId;
+      if (round === 0) throw timeout();
+      assert.equal(repo, healthyRepo);
+      assert.equal(attempt, 0);
+      admitted.set(event.id, round);
+      if (round === 1) clock += 30_000;
+      return event.id;
+    },
+    summarizeDigest: async () => {
+      admitted.set("digest", round);
+      return "digest";
+    },
+    inspectGeneration: async ({ batchId }) => finished.has(batchId)
+      ? { status: "settled", content: sourceByBatch.get(batchId)! } : { status: "running" },
+    abortGeneration: async ({ batchId }) => {
+      const repo = sourceByBatch.get(batchId)!;
+      const seen = abortRounds.get(repo) ?? [];
+      seen.push(round);
+      abortRounds.set(repo, seen);
+      if (repo === stuckRepo || (repo === otherRepos[0] && seen.length === 1)) {
+        clock += 30_000;
+        throw timeout();
+      }
+      finished.add(batchId);
+    },
+    publish: async ({ content }) => {
+      assert.equal(published.has(content), false);
+      published.set(content, round);
+    },
+    onError: (_source, reason) => assert.equal(reason, "TimeoutError"),
+  };
+  let feed = openProjectFeed(options);
+  try {
+    await feed.tick(snapshot(), signal);
+    for (const repo of [stuckRepo, ...otherRepos]) {
+      await feed.tick(snapshot(repo, repo), signal);
+      wall += 1000;
+    }
+    await feed.tick(snapshot(healthyRepo, "digest", "IssuesEvent"), signal);
+    feed.close();
+    feed = openProjectFeed(options);
+    wall += 31 * 60_000;
+    using db = new DatabaseSync(statePath, { readOnly: true });
+    const readStuck = db.prepare("SELECT id, events, content, attempt, nonce, generation_started_at FROM pending_announcements WHERE id = ?");
+    const frozen = readStuck.get(stuckId);
+    assert.ok(frozen);
+    const runStarted = clock;
+    for (round = 1; round <= 20; round++) {
+      const roundStarted = clock;
+      await feed.tick(snapshot(healthyRepo, `healthy-${round}`), signal);
+      assert.ok(clock - roundStarted <= 90_000);
+      assert.deepEqual(readStuck.get(stuckId), frozen);
+      clock = roundStarted + 150_000;
+      wall += 150_000;
+    }
+    assert.equal(clock - runStarted, 50 * 60_000);
+    assert.equal(abortRounds.get(stuckRepo)?.length, 20);
+    assert.deepEqual(abortRounds.get(otherRepos[0]), [1, 2]);
+    assert.deepEqual(abortRounds.get(otherRepos[1]), [2]);
+    assert.equal(admitted.get("healthy-1"), 1);
+    assert.equal(published.get("healthy-1"), 1);
+    assert.equal(admitted.get("digest"), 2);
+    assert.equal(published.get("digest"), 2);
+    assert.equal(published.get(otherRepos[0]), 2);
+    assert.equal(published.get(otherRepos[1]), 2);
+    assert.equal(admitted.size, 21);
+    assert.equal(published.size, 23);
+  } finally {
+    feed.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a Durable provider that ignores cancellation leaves healthy generations running over five recovery rounds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-durable-rotation-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const stuckRepo = "owner/stuck";
+  const healthyRepo = "owner/healthy";
+  const began = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const signal = AbortSignal.timeout(10_000);
+  const outputs: string[] = [];
+  const aborts: number[] = [];
+  const modelInputs: string[] = [];
+  let providerSawAbort = false;
+  let stuckId = "";
+  let round = 0;
+  let wall = Date.parse(fetchedAt);
+  let clock = 0;
+  const snapshot = (repo?: string, id?: string, type: ProjectEvent["type"] = "PushEvent"): ProjectSnapshot => ({
+    fetchedAt: new Date(wall).toISOString(),
+    repositories: (repo ? [repo] : [stuckRepo, healthyRepo]).map((name) => ({ repo: name, events: id ? [{
+      id, type, action: "opened", at: new Date(wall).toISOString(), url: `https://github.com/${name}`,
+    }] : [] })),
+  });
+  const response = (id: string): FauxResponseFactory => (context) => {
+    modelInputs.push(id);
+    assert.match(JSON.stringify(context.messages), new RegExp(id));
+    return fauxAssistantMessage(id);
+  };
+  try {
+    await withAgent(":memory:", [async (context, options) => {
+      modelInputs.push("stuck");
+      assert.match(JSON.stringify(context.messages), /stuck/);
+      assert.ok(options?.signal);
+      options.signal.addEventListener("abort", () => { providerSawAbort = true; }, { once: true });
+      began.resolve();
+      await release.promise;
+      return fauxAssistantMessage("late-stuck");
+    }, response("healthy-1"), response("digest"), ...[2, 3, 4, 5].map((n) => response(`healthy-${n}`))], async (agent) => {
+      const feed = openProjectFeed({
+        statePath, channelId: "channel", repos: [stuckRepo, healthyRepo], now: () => wall, monotonicNow: () => clock,
+        announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
+        summarize: async (request) => {
+          if (request.repo !== stuckRepo) return agent.summarize(request);
+          assert.equal(stuckId, "", "the original generation must stay attached");
+          stuckId = request.batchId;
+          const controller = new AbortController();
+          const result = agent.summarize({ ...request, signal: AbortSignal.any([request.signal, controller.signal]) });
+          await Promise.race([began.promise, result]);
+          controller.abort(new DOMException("caller timeout", "TimeoutError"));
+          return result;
+        },
+        summarizeDigest: agent.summarizeDigest,
+        inspectGeneration: agent.inspectGeneration,
+        abortGeneration: async (request, waitSignal) => {
+          assert.equal(request.batchId, stuckId);
+          assert.equal(request.attempt, 0);
+          // Compress the real Durable wait deadline while still reaching its abort and idle-wait path.
+          const deadline = new AbortController();
+          using timer = setTimeout(() => deadline.abort(new DOMException("abort timeout", "TimeoutError")), 25);
+          try {
+            await assert.rejects(agent.abortGeneration(request, AbortSignal.any([waitSignal, deadline.signal])), { name: "TimeoutError" });
+          } finally {
+            clock += 30_000;
+          }
+          aborts.push(round);
+          deadline.signal.throwIfAborted();
+        },
+        publish: async ({ content }) => outputs.push(content),
+        onError: (_source, reason) => assert.equal(reason, "TimeoutError"),
+      });
+      try {
+        await feed.tick(snapshot(), signal);
+        await feed.tick(snapshot(healthyRepo, "digest", "IssuesEvent"), signal);
+        await feed.tick(snapshot(stuckRepo, "stuck"), signal);
+        wall += 31 * 60_000;
+        using db = new DatabaseSync(statePath, { readOnly: true });
+        const readStuck = db.prepare("SELECT id, events, content, attempt, nonce, generation_started_at FROM pending_announcements WHERE id = ?");
+        const frozen = readStuck.get(stuckId);
+        assert.ok(frozen);
+        for (round = 1; round <= 5; round++) {
+          const beganAt = clock;
+          await feed.tick(snapshot(healthyRepo, `healthy-${round}`), signal);
+          assert.equal(clock - beganAt, 30_000);
+          assert.deepEqual(readStuck.get(stuckId), frozen);
+          wall += 90_000;
+        }
+        assert.deepEqual(aborts, [1, 2, 3, 4, 5]);
+        assert.equal(providerSawAbort, true);
+        assert.deepEqual(outputs, ["healthy-1", "digest", "healthy-2", "healthy-3", "healthy-4", "healthy-5"]);
+        assert.deepEqual(modelInputs, ["stuck", ...outputs]);
+        assert.equal(feed.hasUnsettledGenerations(), true);
+      } finally {
+        release.resolve();
+        feed.close();
+      }
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the read-only scan stops admitting synchronous probes after its monotonic deadline", async () => {
+  const start = Date.parse(fetchedAt);
+  const repos = ["owner/one", "owner/two", "owner/three", "owner/four"];
+  const signal = new AbortController().signal;
+  const queried: string[] = [];
+  const timeout = () => new DOMException("simulated wait", "TimeoutError");
+  let clock = 0;
+  let recovering = false;
+  const feed = openProjectFeed({
+    statePath: ":memory:", channelId: "channel", repos, now: () => start, monotonicNow: () => clock,
+    summarize: async () => {
+      if (recovering) clock += 30_000;
+      throw timeout();
+    },
+    inspectGeneration: ({ batchId }) => {
+      queried.push(batchId);
+      clock += 600;
+      return Promise.resolve({ status: "running" });
+    },
+    abortGeneration: async () => assert.fail("the scan must never abort a generation"),
+    publish: async () => assert.fail("nothing settled"),
+    onError: (_source, reason) => assert.equal(reason, "TimeoutError"),
+  });
+  try {
+    await feed.tick({ fetchedAt, repositories: repos.map((repo) => ({ repo, events: [] })) }, signal);
+    await feed.tick({ fetchedAt, repositories: repos.map((repo) => ({ repo, events: [{
+      id: repo, type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}`,
+    }] })) }, signal);
+    recovering = true;
+    await feed.tick({ fetchedAt, repositories: [] }, signal);
+    assert.equal(queried.length, 2);
+    assert.equal(clock - 60_000, 1200);
+    assert.equal(feed.hasUnsettledGenerations(), true);
+  } finally {
+    feed.close();
   }
 });
 

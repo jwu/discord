@@ -29,6 +29,7 @@ type FeedOptions = {
   announcementIntervals?: ReadonlyMap<ProjectEvent["type"], number | null>;
   maxEventAgeMinutes?: number;
   now?: () => number;
+  monotonicNow?: () => number;
   summarize: (request: SummarizeRequest) => Promise<string | null>;
   summarizeDigest?: (request: SummarizeDigestRequest) => Promise<string | null>;
   inspectGeneration?: (generation: SummaryInput, signal: AbortSignal) => Promise<SummaryInspection>;
@@ -40,6 +41,9 @@ type FeedOptions = {
 
 const batchSize = 8;
 const generationWaitMs = 90_000;
+const generationFreshReserveMs = 30_000;
+const generationRecoveryMs = generationWaitMs - generationFreshReserveMs;
+const generationRecoveryItemMs = 30_000;
 const generationInspectionMs = 1_000;
 const generationLifetimeMs = 30 * 60_000;
 
@@ -152,7 +156,7 @@ export function openProjectFeed(options: FeedOptions) {
 
 function createProjectFeed(db: DatabaseSync, {
   channelId, repos, announcementTypes, announcementIntervals, maxEventAgeMinutes = 60, now = Date.now,
-  summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000, onError,
+  monotonicNow = () => performance.now(), summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000, onError,
 }: FeedOptions) {
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementIntervals?.keys() ?? announcementTypes ?? defaultAnnouncementTypes);
@@ -217,6 +221,7 @@ function createProjectFeed(db: DatabaseSync, {
   const latestSends = new Map<string, symbol>();
   const pendingSettlements = new Map<string, AnnouncementSettlement>();
   const deferredGenerations = new Set<string | number>();
+  const recoveryTail = new Set<string | number>();
   let closed = false;
 
   function acceptsEvent(event: ProjectEvent, oldestEventAt: number) {
@@ -269,27 +274,32 @@ function createProjectFeed(db: DatabaseSync, {
     });
   }
 
-  async function resumeGeneration(generation: SummaryInput, startedAt: number, signal: AbortSignal,
+  async function resumeGeneration(generation: SummaryInput, startedAt: number, signal: AbortSignal, deadline: number,
     resume: (signal: AbortSignal) => Promise<string | null>): Promise<GenerationResult> {
+    function checkDeadline() {
+      signal.throwIfAborted();
+      if (monotonicNow() >= deadline) throw new DOMException("摘要生成恢复超时", "TimeoutError");
+    }
     const remaining = startedAt + generationLifetimeMs - now();
     if (remaining > 0) {
       const waitSignal = remaining < generationWaitMs ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal;
       const content = await resume(waitSignal);
       waitSignal.throwIfAborted();
+      checkDeadline();
       return { content, retryNow: false };
     }
 
     if (!inspectGeneration) throw new Error("缺少摘要生成状态查询处理器");
     const original = await inspectGeneration(generation, signal);
-    signal.throwIfAborted();
+    checkDeadline();
     if (original.status === "settled") return { content: original.content, retryNow: false };
     if (original.status === "missing") return { content: null, retryNow: true };
 
     if (!abortGeneration) throw new Error("缺少摘要生成中止处理器");
     await abortGeneration(generation, signal);
-    signal.throwIfAborted();
+    checkDeadline();
     const afterAbort = await inspectGeneration(generation, signal);
-    signal.throwIfAborted();
+    checkDeadline();
     if (afterAbort.status === "running") throw new Error("超期摘要会话仍在运行");
     console.warn(`频道 ${channelId} 的 ${generation.kind} 摘要生成超期，已确认会话空闲 (${generation.batchId}:${generation.attempt})`);
     return { content: afterAbort.status === "settled" ? afterAbort.content : null, retryNow: true };
@@ -390,27 +400,38 @@ function createProjectFeed(db: DatabaseSync, {
     return events.filter((event) => includedTypes.size ? acceptsEvent(event, oldestEventAt) : Date.parse(event.at ?? "") >= oldestEventAt);
   }
 
-  async function recoverGenerations(oldestEventAt: number, signal: AbortSignal, generationSignal: () => AbortSignal | undefined) {
+  async function recoverGenerations(oldestEventAt: number, signal: AbortSignal) {
     const failed = new Set<string | number>();
 
-    async function resolve(generation: SummaryInput, startedAt: number, waitSignal: AbortSignal, probe: boolean,
+    async function resolve(generation: SummaryInput, startedAt: number, waitSignal: AbortSignal, deadline: number | undefined,
       summarize: (signal: AbortSignal) => Promise<string | null>) {
-      if (!probe) return resumeGeneration(generation, startedAt, waitSignal, summarize);
+      if (deadline !== undefined) return resumeGeneration(generation, startedAt, waitSignal, deadline, summarize);
       const inspected = await inspectGeneration?.(generation, waitSignal);
       waitSignal.throwIfAborted();
       if (inspected?.status === "settled") return { content: inspected.content, retryNow: false };
     }
 
-    async function recover(item: GenerationRow, waitSignal: AbortSignal, probe: boolean) {
+    function recordFailure(id: string | number, source: string, error: unknown, retry: boolean) {
+      signal.throwIfAborted();
+      if (retry) {
+        recoveryTail.delete(id);
+        recoveryTail.add(id);
+      }
+      failed.add(id);
+      onError(source, error instanceof Error ? error.name : "Unknown error");
+    }
+
+    async function recover(item: GenerationRow, waitSignal: AbortSignal, deadline?: number) {
       if (item.kind === "announce") {
         const row = getPending.get(item.id) as PendingAnnouncement | undefined;
         if (!row || row.generation_started_at === null) return;
         const { id, repo, attempt } = row;
         try {
           const queued = JSON.parse(row.events) as ProjectEvent[];
-          const result = await resolve({ kind: "announce", batchId: id, attempt }, row.generation_started_at, waitSignal, probe,
+          const result = await resolve({ kind: "announce", batchId: id, attempt }, row.generation_started_at, waitSignal, deadline,
             (resumeSignal) => summarizeBatch(repo, queued, id, attempt, resumeSignal));
           if (!result) return;
+          recoveryTail.delete(id);
           failed.delete(id);
           const events = currentAnnouncementEvents(row, queued, oldestEventAt, true);
           if (!events.length) delivered.run(id);
@@ -420,12 +441,10 @@ function createProjectFeed(db: DatabaseSync, {
           else {
             incrementAttempt.run(id);
             if (result.retryNow) deferredGenerations.add(id);
-            else throw new Error("Agent 未返回摘要");
+            else recordFailure(id, repo, new Error("Agent 未返回摘要"), false);
           }
         } catch (error) {
-          if (signal.aborted) throw error;
-          failed.add(id);
-          onError(repo, error instanceof Error ? error.name : "Unknown error");
+          recordFailure(id, repo, error, deadline !== undefined);
         }
         return;
       }
@@ -436,9 +455,10 @@ function createProjectFeed(db: DatabaseSync, {
       try {
         const events = readDigestEvents(window);
         const batchId = digestId(channelId, eventType, events.map(({ event }) => event.id));
-        const result = await resolve({ kind: "digest", channelId, eventType, events, batchId, attempt }, row.generation_started_at, waitSignal, probe,
+        const result = await resolve({ kind: "digest", channelId, eventType, events, batchId, attempt }, row.generation_started_at, waitSignal, deadline,
           (resumeSignal) => summarizeWindow(eventType, events, batchId, attempt, resumeSignal));
         if (!result) return;
+        recoveryTail.delete(window);
         failed.delete(window);
         const filtered = transaction(() => filterDigest(row));
         if (filtered === "removed") return;
@@ -447,32 +467,49 @@ function createProjectFeed(db: DatabaseSync, {
         else {
           retryDigest.run(window);
           if (result.retryNow) deferredGenerations.add(window);
-          else throw new Error("Agent 未返回摘要");
+          else recordFailure(window, eventType, new Error("Agent 未返回摘要"), false);
         }
       } catch (error) {
-        if (signal.aborted) throw error;
-        failed.add(window);
-        onError(eventType, error instanceof Error ? error.name : "Unknown error");
+        recordFailure(window, eventType, error, deadline !== undefined);
       }
     }
 
-    // Recover the oldest persisted attempts before admitting fresh work or sending to Discord.
-    for (const item of listGenerations.all(channelId, channelId) as GenerationRow[]) {
-      signal.throwIfAborted();
-      const waitSignal = generationSignal();
-      if (!waitSignal) break;
-      await recover(item, waitSignal, false);
+    const ordered = listGenerations.all(channelId, channelId) as GenerationRow[];
+    const first = new Map(ordered.map((item) => [item.id, item]));
+    const tail: GenerationRow[] = [];
+    for (const id of recoveryTail) {
+      const item = first.get(id);
+      if (!item) recoveryTail.delete(id);
+      else {
+        first.delete(id);
+        tail.push(item);
+      }
     }
-    // A terminal result can still be used without waiting for a model or asking it to abort.
-    if (!generationSignal() && inspectGeneration) {
+    const start = monotonicNow();
+    const recoveryDeadline = start + generationRecoveryMs;
+    let usedItemAllowance = false;
+    // Pending work keeps its age order until a failed wait moves it behind the other items.
+    for (const item of [...first.values(), ...tail]) {
+      signal.throwIfAborted();
+      const itemStart = monotonicNow();
+      if (itemStart >= recoveryDeadline) break;
+      const deadline = Math.min(itemStart + generationRecoveryItemMs, recoveryDeadline);
+      const itemSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(deadline - itemStart))]);
+      await recover(item, itemSignal, deadline);
+      usedItemAllowance ||= itemSignal.aborted || monotonicNow() >= deadline;
+    }
+    const recoveryUsed = Math.min(generationRecoveryMs, monotonicNow() - start);
+    // This separate allowance only reads terminal results, even when the model wait timed out.
+    if (inspectGeneration && (usedItemAllowance || recoveryUsed === generationRecoveryMs)) {
+      const probeDeadline = monotonicNow() + generationInspectionMs;
       const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(generationInspectionMs)]);
       for (const item of listGenerations.all(channelId, channelId) as GenerationRow[]) {
         signal.throwIfAborted();
-        if (probeSignal.aborted) break;
-        await recover(item, probeSignal, true);
+        if (probeSignal.aborted || monotonicNow() >= probeDeadline) break;
+        await recover(item, probeSignal);
       }
     }
-    return failed;
+    return { failed, recoveryUsed };
   }
 
   async function generateAnnouncement(id: string, repo: string, events: ProjectEvent[], attempt: number, signal: AbortSignal) {
@@ -597,15 +634,17 @@ function createProjectFeed(db: DatabaseSync, {
       const oldestEventAt = Date.parse(snapshot.fetchedAt) - maxEventAgeMinutes * 60_000;
       if (!Number.isFinite(oldestEventAt)) throw new Error("GitHub 快照时间无效");
       const tickStartedAt = now();
-      const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(generationWaitMs)]);
-      const generationSignal = () => !waitSignal.aborted && now() < tickStartedAt + generationWaitMs ? waitSignal : undefined;
       if (dueWindow.get(channelId, tickStartedAt)) sealWindows.run(channelId, tickStartedAt);
       for (const activity of snapshot.repositories) {
         if (!subscribedRepos.has(activity.repo)) continue;
         if ("unavailable" in activity) onError(activity.repo, activity.unavailable);
         else ingest(activity.repo, activity.events, oldestEventAt);
       }
-      const failed = await recoverGenerations(oldestEventAt, signal, generationSignal);
+      const { failed, recoveryUsed } = await recoverGenerations(oldestEventAt, signal);
+      const freshBudget = generationWaitMs - recoveryUsed;
+      const freshDeadline = monotonicNow() + freshBudget;
+      const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(freshBudget))]);
+      const generationSignal = () => !waitSignal.aborted && monotonicNow() < freshDeadline ? waitSignal : undefined;
       await generateDeferred(oldestEventAt, signal, generationSignal, failed);
 
       const blockedRepos = new Set<string>();
@@ -672,6 +711,7 @@ function createProjectFeed(db: DatabaseSync, {
         latestSends.clear();
         pendingSettlements.clear();
         deferredGenerations.clear();
+        recoveryTail.clear();
       }
     },
   };
