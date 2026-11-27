@@ -904,9 +904,25 @@ test("dry run and validation failure never stop the Bot or publish a release rec
   const invalid = await env.run("deploy", { ...validSettings, STATE_PATH: "/elsewhere/feed.sqlite3" });
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /配置校验失败/);
+  assert.match(invalid.stderr, /校验诊断：[^\n]*STATE_PATH/);
   const dry = await env.run("dry-run");
   assert.equal(dry.status, 0, dry.stderr);
   assert.match(dry.stdout, /已通过远程预检/);
+  assert.equal(env.read("transitions"), "");
+  assert.equal(env.read("local-id"), oldId);
+  assert.deepEqual(readdirSync(env.releases), [".lock"]);
+});
+
+test("checkout mode is scoped and candidate validation only reports allowlisted diagnostics", async (context) => {
+  const env = fixture(context);
+  env.mark("fail-validation", "yes");
+  const result = await env.run("dry-run");
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(env.read("checkout-umask"), "022");
+  assert.equal(env.read("validation-umask"), "077");
+  assert.equal(env.read("validation-modes"), "700 600 600");
+  assert.match(result.stderr, /候选镜像校验诊断：Permission denied、ERR_INVALID_PACKAGE_CONFIG、EACCES、\/app\/package\.json、DISCORD_MODEL_PROVIDER\n候选镜像配置校验失败/);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-output-marker|fake-log\.invalid|private-url-path|ghp_fake_validation_token|hidden-diagnostic-details/);
   assert.equal(env.read("transitions"), "");
   assert.equal(env.read("local-id"), oldId);
   assert.deepEqual(readdirSync(env.releases), [".lock"]);
