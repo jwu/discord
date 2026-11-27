@@ -92,9 +92,9 @@ npm start -- ./settings.test.json
 | `pull_request_review_comment` | PR diff 上新增行内评论。 |
 | `commit_comment` | commit 上新增评论。 |
 
-省略 `events` 或沿用仓库数组时，默认播报 Push、Issue、PR 和 Release。各类评论通过 `events` 单独启用，播报会使用 GitHub 提供的评论内容和原文链接。设为 `[]` 可以暂停该频道的播报，`/ask` 仍可查询订阅仓库。重启后应用新配置，未发出的旧批次也会按新规则过滤。重新启用事件类型时，Bot 不补发已见过的事件。
+省略 `events` 或沿用仓库数组时，默认播报 Push、Issue、PR 和 Release。各类评论通过 `events` 单独启用，播报会使用 GitHub 提供的评论内容和原文链接。设为 `[]` 可以暂停该频道的播报，`/ask` 仍可查询订阅仓库。重启后应用新配置，尚未尝试发送的旧批次也会按新规则过滤。重新启用事件类型时，Bot 会继续重试结果未确认的批次。
 
-每轮以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。待发队列在后续轮询也会过滤过期事件，混合批次仅用剩余事件重新生成摘要。`/ask` 继续查询 GitHub 返回的近期事件。 GitHub Events 可能延迟到达，较短的时限会略过更多延迟事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
+每轮以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。尚未尝试发送的批次在后续轮询也会过滤过期事件，混合批次仅用剩余事件重新生成摘要。`/ask` 继续查询 GitHub 返回的近期事件。 GitHub Events 可能延迟到达，较短的时限会略过更多延迟事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
 ## 测试环境联调
 
@@ -106,7 +106,7 @@ npm start -- ./settings.test.json
 
 问答会话库可以继续使用原来的 `DISCORD_ASK_STATE_PATH`。每份状态只由一个 Bot 实例写入。
 
-待播报事件和生成后的摘要都会落盘。发送失败后会重试已保存的摘要，并复用 Discord 消息 nonce。Discord 只在有限时间内按 nonce 去重。如果 Discord 已接受消息，但进程在确认成功前中断且超出该窗口后才重试，可能出现重复播报。Pi Durable 会保留问答上下文，重启时尚未发送的 Discord 交互回复不会自动补发。
+待播报事件和生成后的摘要都会落盘。单次发送最多等待 30 秒。发送失败、超时或关闭时结果尚未确认的批次会保留原摘要和 Discord 消息 nonce，在后续轮询中重试。Discord 只在有限时间内按 nonce 去重。如果 Discord 已接受消息，但进程在确认成功前中断且超出该窗口后才重试，可能出现重复播报。Pi Durable 会保留问答上下文，重启时尚未发送的 Discord 交互回复不会自动补发。
 
 用 `npm run typecheck` 运行严格类型检查。用 `npm test` 离线验证旧库兼容、播报补发、频道订阅与轮询调度、问答持久化。
 

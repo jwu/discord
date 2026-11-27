@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { configureBotModels } from "./bot_models.ts";
@@ -11,7 +12,7 @@ import { readBotSettings } from "./bot_settings.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectSnapshot } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
-import { nextProjectPollAt, planProjectPoll, pollProjectChannels } from "./project_poll.ts";
+import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
 
 const model = { provider: "faux", modelId: "faux-1" };
 const fetchedAt = "2026-01-01T00:00:00.000Z";
@@ -186,6 +187,153 @@ test("the shared agent announces only new events and retries a saved Discord sen
   }
 });
 
+test("shutdown releases a hung publish and preserves its pending message across restart", { timeout: 2_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-abort-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const shutdown = new AbortController();
+  const started = Promise.withResolvers<AbortSignal>();
+  const response = Promise.withResolvers<void>();
+  const sent: { content: string; nonce: string }[] = [];
+  const options = {
+    statePath, channelId: "channel", repos: [repo],
+    summarize: async () => "saved announcement",
+    onError: (repo: string, reason: string) => assert.fail(`${repo}: ${reason}`),
+  };
+  const baseline: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [] }] };
+  const snapshot: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [
+    { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` },
+  ] }] };
+  try {
+    const feed = openProjectFeed({
+      ...options,
+      publish: (message, signal) => {
+        sent.push(message);
+        started.resolve(signal);
+        return response.promise;
+      },
+    });
+    try {
+      await feed.tick(baseline, shutdown.signal);
+      const tick = feed.tick(snapshot, shutdown.signal);
+      const publishSignal = await Promise.race([started.promise, tick]);
+      assert.ok(publishSignal);
+      shutdown.abort();
+      await assert.rejects(tick, { name: "AbortError" });
+      assert.equal(publishSignal.reason, shutdown.signal.reason);
+    } finally {
+      shutdown.abort();
+      feed.close();
+    }
+    response.resolve();
+    await nextTurn();
+    {
+      using store = new DatabaseSync(statePath, { readOnly: true });
+      assert.deepEqual(store.prepare("SELECT substr(id, 1, 24) AS nonce, content FROM pending_announcements").all().map((row) => ({ ...row })), sent);
+    }
+    const retryOptions = {
+      ...options,
+      summarize: async () => assert.fail("the saved content should be reused"),
+      publish: async (message: { content: string; nonce: string }) => sent.push(message),
+    };
+    const later = { ...snapshot, fetchedAt: "2026-01-02T00:00:00.000Z" };
+    const signal = AbortSignal.timeout(1_000);
+    const paused = openProjectFeed({ ...retryOptions, announcementTypes: [] });
+    try {
+      await paused.tick(later, signal);
+      assert.equal(sent.length, 1);
+    } finally {
+      paused.close();
+    }
+    const retry = openProjectFeed(retryOptions);
+    try {
+      await retry.tick(later, signal);
+      await retry.tick(later, signal);
+    } finally {
+      retry.close();
+    }
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1], sent[0]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a timed-out publish retries the same nonce on the next tick", { timeout: 2_000 }, async () => {
+  const repo = "owner/project";
+  const shutdown = new AbortController();
+  const response = Promise.withResolvers<void>();
+  const sent: { content: string; nonce: string }[] = [];
+  const errors: string[] = [];
+  let publishSignal: AbortSignal | undefined;
+  const feed = openProjectFeed({
+    statePath: ":memory:", channelId: "channel", repos: [repo], publishTimeoutMs: 10,
+    summarize: async () => "saved announcement",
+    publish: (message, signal) => {
+      sent.push(message);
+      if (sent.length !== 1) return Promise.resolve();
+      publishSignal = signal;
+      return response.promise;
+    },
+    onError: (_repo, reason) => errors.push(reason),
+  });
+  const snapshot: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [
+    { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` },
+  ] }] };
+  // AbortSignal.timeout uses an unref'ed timer; keep the hung publish test alive.
+  using watchdog = setTimeout(() => shutdown.abort(new Error("publish did not time out")), 1_000);
+  try {
+    await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, shutdown.signal);
+    await feed.tick(snapshot, shutdown.signal);
+    assert.deepEqual(errors, ["TimeoutError"]);
+    assert.equal(publishSignal?.reason?.name, "TimeoutError");
+    await feed.tick(snapshot, shutdown.signal);
+    response.reject(new Error("the timed-out request eventually failed"));
+    await feed.tick(snapshot, shutdown.signal);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1], sent[0]);
+    assert.deepEqual(errors, ["TimeoutError"]);
+  } finally {
+    feed.close();
+  }
+});
+
+test("migration preserves the nonce and summary of a legacy pending send", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-migration-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const id = "a".repeat(64);
+  const sent: { content: string; nonce: string }[] = [];
+  try {
+    {
+      using store = new DatabaseSync(statePath);
+      store.exec(`
+        CREATE TABLE pending_announcements (
+          id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, repo TEXT NOT NULL,
+          events TEXT NOT NULL, content TEXT, attempt INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      const events = [{ id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` }];
+      store.prepare("INSERT INTO pending_announcements VALUES (?, ?, ?, ?, ?, 0)")
+        .run(id, "channel", repo, JSON.stringify(events), "legacy summary");
+    }
+    const feed = openProjectFeed({
+      statePath, channelId: "channel", repos: [repo],
+      summarize: async () => assert.fail("the legacy summary should be reused"),
+      publish: async (message) => sent.push(message),
+      onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
+    });
+    try {
+      await feed.tick({ fetchedAt: "2026-01-02T00:00:00.000Z", repositories: [] }, AbortSignal.timeout(1_000));
+    } finally {
+      feed.close();
+    }
+    assert.deepEqual(sent, [{ content: "legacy summary", nonce: id.slice(0, 24) }]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("channel subscriptions preserve legacy feed state and scope ask history to the repository set", () => {
   const legacy = "123456789012345678";
   const extra = "123456789012345679";
@@ -260,29 +408,21 @@ test("channel poll intervals reject invalid JSON values and unknown subscription
   assert.throws(() => projectChannels({ POLL_INTERVAL_SECONDS: "59" }, { [channel]: repos }), /POLL_INTERVAL_SECONDS 必须是 60 到 2147483 之间的整数/);
 });
 
-test("poll planning combines due channels and waits for the earliest completion-based deadline", () => {
+test("poll planning finds due channels and waits for the earliest completion-based deadline", () => {
   const fast = { repos: ["owner/shared", "owner/fast"], nextAt: 0 };
   const slow = { repos: ["owner/shared", "owner/slow"], nextAt: 0 };
   const channels = [fast, slow];
-  assert.deepEqual(planProjectPoll(channels, 0), {
-    due: channels,
-    repos: ["owner/shared", "owner/fast", "owner/slow"],
-    delayMs: 0,
-  });
+  assert.deepEqual(planProjectPoll(channels, 0), { due: channels, delayMs: 0 });
 
   fast.nextAt = nextProjectPollAt(5_000, 60);
   slow.nextAt = nextProjectPollAt(12_000, 120);
-  assert.deepEqual(planProjectPoll(channels, 12_000), { due: [], repos: [], delayMs: 53_000 });
-  assert.deepEqual(planProjectPoll(channels, 65_000), { due: [fast], repos: fast.repos, delayMs: 0 });
+  assert.deepEqual(planProjectPoll(channels, 12_000), { due: [], delayMs: 53_000 });
+  assert.deepEqual(planProjectPoll(channels, 65_000), { due: [fast], delayMs: 0 });
 
   fast.nextAt = nextProjectPollAt(75_000, 60);
-  assert.deepEqual(planProjectPoll(channels, 75_000), { due: [], repos: [], delayMs: 57_000 });
-  assert.deepEqual(planProjectPoll(channels, 132_000), { due: [slow], repos: slow.repos, delayMs: 0 });
-  assert.deepEqual(planProjectPoll(channels, 135_000), {
-    due: channels,
-    repos: ["owner/shared", "owner/fast", "owner/slow"],
-    delayMs: 0,
-  });
+  assert.deepEqual(planProjectPoll(channels, 75_000), { due: [], delayMs: 57_000 });
+  assert.deepEqual(planProjectPoll(channels, 132_000), { due: [slow], delayMs: 0 });
+  assert.deepEqual(planProjectPoll(channels, 135_000), { due: channels, delayMs: 0 });
 });
 
 test("polls schedule retries after a fetch failure and continue after a channel failure", async () => {
@@ -294,7 +434,8 @@ test("polls schedule retries after a fetch failure and continue after a channel 
   let now = 1;
   const channels = [
     {
-      repos: ["owner/first"], pollIntervalSeconds: 60, nextAt: 0,
+      channelId: "first", repos: ["owner/first"], pollIntervalSeconds: 60, nextAt: 0,
+      openFeed: () => assert.fail("should keep the open feed"),
       feed: {
         async tick() {
           now += 2;
@@ -304,7 +445,8 @@ test("polls schedule retries after a fetch failure and continue after a channel 
       },
     },
     {
-      repos: ["owner/second"], pollIntervalSeconds: 120, nextAt: 0,
+      channelId: "second", repos: ["owner/second"], pollIntervalSeconds: 120, nextAt: 0,
+      openFeed: () => assert.fail("should keep the open feed"),
       feed: {
         async tick(snapshot: ProjectSnapshot) {
           now += 3;
@@ -321,6 +463,7 @@ test("polls schedule retries after a fetch failure and continue after a channel 
       if (!snapshot) throw fetchError;
       return snapshot;
     },
+    onOpenError: (_channelId: string, error: unknown) => assert.ifError(error),
     onFetchError: (error: unknown) => errors.push(error),
     onTickError: (error: unknown) => errors.push(error),
   };
@@ -335,6 +478,116 @@ test("polls schedule retries after a fetch failure and continue after a channel 
   assert.deepEqual(errors, [fetchError, tickError]);
   assert.deepEqual(successfulTicks, [snapshot]);
   assert.deepEqual(channels.map(({ nextAt }) => nextAt), [180_003, 240_006]);
+});
+
+test("the polling loop waits for the earliest channel and retries a feed that failed to open", { timeout: 2_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-poll-"));
+  const badPath = join(directory, "unavailable.sqlite3");
+  const shutdown = new AbortController();
+  const opened: [string, number][] = [];
+  const failed: [string, number][] = [];
+  const requested: [number, readonly string[]][] = [];
+  const published: [string, number][] = [];
+  const closed: string[] = [];
+  const delays: number[] = [];
+  let now = 0;
+  const healthyRepo = "owner/healthy";
+  const recoveringRepo = "owner/recovering";
+  const channels = ([
+    ["recovering", recoveringRepo, 90, badPath],
+    ["healthy", healthyRepo, 60, join(directory, "healthy.sqlite3")],
+  ] as const).map(([channelId, repo, pollIntervalSeconds, statePath]) => ({
+    channelId, repos: [repo], pollIntervalSeconds,
+    openFeed() {
+      opened.push([channelId, now]);
+      const feed = openProjectFeed({
+        statePath, channelId, repos: [repo],
+        summarize: async () => repo,
+        publish: async () => published.push([channelId, now]),
+        onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
+      });
+      return { tick: feed.tick, close() { feed.close(); closed.push(channelId); } };
+    },
+  }));
+  try {
+    await mkdir(badPath);
+    await runProjectPoll(channels, {
+      signal: shutdown.signal,
+      now: () => now,
+      wait: async (delayMs) => {
+        delays.push(delayMs);
+        if (now === 90_000) await rm(badPath, { recursive: true });
+        if (delays.length === 7) shutdown.abort();
+        now += delayMs;
+      },
+      fetchActivity: async (repos) => {
+        requested.push([now, repos]);
+        const repositories = repos.map((repo) => ({
+          repo,
+          events: now >= (repo === healthyRepo ? 60_000 : 270_000)
+            ? [{ id: repo, type: "PushEvent" as const, at: fetchedAt, url: `https://github.com/${repo}` }]
+            : [],
+        }));
+        return { fetchedAt, repositories };
+      },
+      onOpenError: (channelId, error) => {
+        assert.match(String(error), /unable to open database file/);
+        failed.push([channelId, now]);
+      },
+      onFetchError: assert.ifError,
+      onTickError: assert.ifError,
+    });
+    assert.deepEqual(delays, [60_000, 30_000, 30_000, 60_000, 60_000, 30_000, 30_000]);
+    assert.deepEqual(opened, [["recovering", 0], ["healthy", 0], ["recovering", 90_000], ["recovering", 180_000]]);
+    assert.deepEqual(failed, [["recovering", 0], ["recovering", 90_000]]);
+    assert.deepEqual(requested, [
+      [0, [healthyRepo]], [60_000, [healthyRepo]], [120_000, [healthyRepo]],
+      [180_000, [recoveringRepo, healthyRepo]], [240_000, [healthyRepo]], [270_000, [recoveringRepo]],
+    ]);
+    assert.deepEqual(published, [["healthy", 60_000], ["recovering", 270_000]]);
+    assert.deepEqual(closed, ["recovering", "healthy"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the polling loop aborts while sleeping at the maximum configured interval", { timeout: 2_000 }, async (context) => {
+  const shutdown = new AbortController();
+  const signal = AbortSignal.any([shutdown.signal, context.signal]);
+  const sleeping = Promise.withResolvers<void>();
+  let ticks = 0;
+  let closes = 0;
+  const task = runProjectPoll([{
+    channelId: "channel", repos: ["owner/project"], pollIntervalSeconds: 2_147_483,
+    openFeed: () => ({
+      async tick() { ticks++; },
+      close() { closes++; },
+    }),
+  }], {
+    signal,
+    now: () => 100,
+    wait: async (delayMs, waitSignal) => {
+      assert.equal(delayMs, 2_147_483_000);
+      assert.equal(waitSignal, signal);
+      const timer = sleep(delayMs, undefined, { signal: waitSignal });
+      sleeping.resolve();
+      await timer;
+    },
+    fetchActivity: async () => ({ fetchedAt, repositories: [] }),
+    onOpenError: (_channelId, error) => assert.ifError(error),
+    onFetchError: assert.ifError,
+    onTickError: assert.ifError,
+  });
+  try {
+    await Promise.race([sleeping.promise, task]);
+    assert.equal(ticks, 1);
+    assert.equal(closes, 0);
+  } finally {
+    shutdown.abort();
+    await task;
+  }
+  assert.equal(ticks, 1);
+  assert.equal(closes, 1);
 });
 
 test("settings.json supplies subscriptions, native JSON values, and model credentials", async () => {
@@ -525,7 +778,8 @@ test("staggered channel polls fetch normalized shared repositories once and rout
       onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
     });
     return {
-      repos: route.repos, pollIntervalSeconds: route.pollIntervalSeconds, nextAt: 0,
+      channelId, repos: route.repos, pollIntervalSeconds: route.pollIntervalSeconds, nextAt: 0,
+      openFeed: () => assert.fail("should keep the open feed"),
       feed: {
         close: feed.close,
         async tick(snapshot: ProjectSnapshot, signal: AbortSignal) {
@@ -546,6 +800,7 @@ test("staggered channel polls fetch normalized shared repositories once and rout
     const delayMs = await pollProjectChannels(channels, {
       signal, now: () => now,
       fetchActivity: (repos, signal) => fetchProjectActivity(repos, { signal, limit: 100, fetcher }),
+      onOpenError: (_channelId, error) => assert.ifError(error),
       onFetchError: assert.ifError, onTickError: assert.ifError,
     });
     return { requested: [...requested], ticked: [...ticked], delayMs };
@@ -576,7 +831,7 @@ test("staggered channel polls fetch normalized shared repositories once and rout
   }
 });
 
-test("narrowing a subscription removes excluded queued events and regenerates mixed summaries", async () => {
+test("narrowing a subscription filters unsent batches and regenerates mixed summaries", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-filter-queue-"));
   const agentPath = join(directory, "agent.sqlite3");
   const statePath = join(directory, "feed.sqlite3");
@@ -592,27 +847,30 @@ test("narrowing a subscription removes excluded queued events and regenerates mi
     ] },
     { repo: pushOnly, events: [{ id: "only-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${pushOnly}` }] },
   ] };
-  const failures: string[] = [];
-  const attempts: { content: string; nonce: string }[] = [];
-  const options = { statePath, channelId: "channel", repos: [repo, pushOnly], onError: (name: string) => failures.push(name) };
+  const attempts: string[] = [];
+  const options = {
+    statePath, channelId: "channel", repos: [repo, pushOnly],
+    onError: (repo: string, reason: string) => assert.fail(`${repo}: ${reason}`),
+  };
   try {
-    await withAgent(agentPath, [fauxAssistantMessage([fauxText("old mixed summary")]), fauxAssistantMessage([fauxText("old push summary")])], async (agent) => {
+    await withAgent(agentPath, [fauxAssistantMessage([fauxText("old mixed summary")])], async (agent) => {
+      const shutdown = new AbortController();
       const feed = openProjectFeed({
         ...options,
-        summarize: agent.summarize,
-        publish: async (message) => {
-          attempts.push(message);
-          throw new Error("Discord send failed");
+        summarize: async (request) => {
+          const content = await agent.summarize(request);
+          shutdown.abort();
+          return content;
         },
+        publish: async () => assert.fail("shutdown should prevent the first send"),
       });
       try {
         await feed.tick(baseline, signal);
-        await feed.tick(snapshot, signal);
+        await assert.rejects(feed.tick(snapshot, shutdown.signal), { name: "AbortError" });
       } finally {
         feed.close();
       }
     });
-    assert.deepEqual(failures, [repo, pushOnly]);
 
     await withAgent(agentPath, [(context) => {
       const messages = JSON.stringify(context.messages);
@@ -622,7 +880,7 @@ test("narrowing a subscription removes excluded queued events and regenerates mi
     }], async (agent) => {
       const feed = openProjectFeed({
         ...options, announcementTypes: ["IssuesEvent"], summarize: agent.summarize,
-        publish: async (message) => attempts.push(message),
+        publish: async ({ content }) => attempts.push(content),
       });
       try {
         await feed.tick(snapshot, signal);
@@ -633,22 +891,20 @@ test("narrowing a subscription removes excluded queued events and regenerates mi
     const restored = openProjectFeed({
       ...options,
       summarize: async () => assert.fail("previously seen events should stay seen"),
-      publish: async (message) => attempts.push(message),
+      publish: async ({ content }) => attempts.push(content),
     });
     try {
       await restored.tick(snapshot, signal);
     } finally {
       restored.close();
     }
-    assert.deepEqual(failures, [repo, pushOnly]);
-    assert.deepEqual(attempts.map(({ content }) => content), ["old mixed summary", "old push summary", "only issue summary"]);
-    assert.notEqual(attempts[0].nonce, attempts[2].nonce);
+    assert.deepEqual(attempts, ["only issue summary"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
-test("broadcasts skip old GitHub events and discard an expired part of a batch on retry", async () => {
+test("broadcasts skip old GitHub events and remove the expired part of an unsent batch", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-age-"));
   const statePath = join(directory, "feed.sqlite3");
   const repo = "owner/project";
@@ -673,16 +929,19 @@ test("broadcasts skip old GitHub events and discard an expired part of a batch o
     onError: (_repo: string, reason: string) => errors.push(reason),
   };
   try {
+    const shutdown = new AbortController();
     const first = openProjectFeed({
       ...options,
-      publish: async ({ content }) => {
-        attempts.push(content);
-        throw new Error("Discord send failed");
+      summarize: async (request) => {
+        const content = await options.summarize(request);
+        shutdown.abort();
+        return content;
       },
+      publish: async () => assert.fail("shutdown should prevent the first send"),
     });
     try {
       await first.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
-      await first.tick(snapshot, signal);
+      await assert.rejects(first.tick(snapshot, shutdown.signal), { name: "AbortError" });
     } finally {
       first.close();
     }
@@ -695,8 +954,8 @@ test("broadcasts skip old GitHub events and discard an expired part of a batch o
       retry.close();
     }
     assert.deepEqual(requests, [["at-original-cutoff", "recent"], ["recent"]]);
-    assert.deepEqual(attempts, ["at-original-cutoff,recent", "recent"]);
-    assert.deepEqual(errors, ["Error"]);
+    assert.deepEqual(attempts, ["recent"]);
+    assert.deepEqual(errors, []);
     const store = new DatabaseSync(statePath, { readOnly: true });
     try {
       assert.equal(store.prepare("SELECT count(*) AS total FROM seen").get()?.total, 4);

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import type { ProjectEvent, ProjectSnapshot, SummarizeRequest } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
-type PendingAnnouncement = { id: string; repo: string; events: string; content: string | null; attempt: number };
+type PendingAnnouncement = { id: string; repo: string; events: string; content: string | null; attempt: number; sending: number };
 
 type FeedOptions = {
   statePath: string;
@@ -12,7 +13,8 @@ type FeedOptions = {
   announcementTypes?: readonly ProjectEvent["type"][];
   maxEventAgeMinutes?: number;
   summarize: (request: SummarizeRequest) => Promise<string | null>;
-  publish: (message: { content: string; nonce: string }) => Promise<unknown>;
+  publish: (message: { content: string; nonce: string }, signal: AbortSignal) => Promise<unknown>;
+  publishTimeoutMs?: number;
   onError: (repo: string, reason: string) => void;
 };
 
@@ -36,28 +38,48 @@ function shouldAnnounce(event: ProjectEvent) {
   }
 }
 
-export function openProjectFeed({ statePath, channelId, repos, announcementTypes, maxEventAgeMinutes = 60, summarize, publish, onError }: FeedOptions) {
+export function openProjectFeed(options: FeedOptions) {
+  const db = new DatabaseSync(options.statePath);
+  try {
+    db.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS repositories (name TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS pending_announcements (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        events TEXT NOT NULL,
+        content TEXT,
+        attempt INTEGER NOT NULL DEFAULT 0,
+        sending INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    if (!db.prepare("PRAGMA table_info(pending_announcements)").all().some(({ name }) => name === "sending")) {
+      // A saved legacy summary may already have been sent.
+      db.exec(`
+        ALTER TABLE pending_announcements ADD COLUMN sending INTEGER NOT NULL DEFAULT 0;
+        UPDATE pending_announcements SET sending = 1 WHERE content IS NOT NULL;
+      `);
+    }
+    db.exec("COMMIT");
+    return createProjectFeed(db, options);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+function createProjectFeed(db: DatabaseSync, { channelId, repos, announcementTypes, maxEventAgeMinutes = 60, summarize, publish, publishTimeoutMs = 30_000, onError }: FeedOptions) {
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementTypes ?? defaultAnnouncementTypes);
-  const db = new DatabaseSync(statePath);
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS repositories (name TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS pending_announcements (
-      id TEXT PRIMARY KEY,
-      channel_id TEXT NOT NULL,
-      repo TEXT NOT NULL,
-      events TEXT NOT NULL,
-      content TEXT,
-      attempt INTEGER NOT NULL DEFAULT 0
-    );
-  `);
   const knownRepo = db.prepare("SELECT 1 FROM repositories WHERE name = ?");
   const addRepo = db.prepare("INSERT INTO repositories VALUES (?)");
   const recordEvent = db.prepare("INSERT OR IGNORE INTO seen VALUES (?)");
   const enqueue = db.prepare("INSERT INTO pending_announcements (id, channel_id, repo, events) VALUES (?, ?, ?, ?)");
-  const listPending = db.prepare("SELECT id, repo, events, content, attempt FROM pending_announcements WHERE channel_id = ? ORDER BY rowid");
+  const listPending = db.prepare("SELECT id, repo, events, content, attempt, sending FROM pending_announcements WHERE channel_id = ? ORDER BY rowid");
   const saveContent = db.prepare("UPDATE pending_announcements SET content = ? WHERE id = ?");
+  const markSending = db.prepare("UPDATE pending_announcements SET sending = 1 WHERE id = ?");
   const narrowPending = db.prepare("UPDATE pending_announcements SET id = ?, events = ?, content = NULL, attempt = 0 WHERE id = ?");
   const incrementAttempt = db.prepare("UPDATE pending_announcements SET attempt = attempt + 1 WHERE id = ?");
   const delivered = db.prepare("DELETE FROM pending_announcements WHERE id = ?");
@@ -112,7 +134,9 @@ export function openProjectFeed({ statePath, channelId, repos, announcementTypes
         try {
           let { id, content, attempt } = row;
           const queuedEvents = JSON.parse(row.events) as ProjectEvent[];
-          const events = queuedEvents.filter((event) => acceptsEvent(event, oldestEventAt));
+          // Keep unconfirmed sends pending during a pause and retry them unchanged afterward.
+          if (row.sending && !includedTypes.size) continue;
+          const events = row.sending ? queuedEvents : queuedEvents.filter((event) => acceptsEvent(event, oldestEventAt));
           if (!events.length) {
             delivered.run(id);
             continue;
@@ -139,7 +163,17 @@ export function openProjectFeed({ statePath, channelId, repos, announcementTypes
             saveContent.run(content, id);
           }
           signal.throwIfAborted();
-          await publish({ content, nonce: id.slice(0, 24) });
+          const sendSignal = AbortSignal.any([signal, AbortSignal.timeout(publishTimeoutMs)]);
+          const aborted = Promise.withResolvers<never>();
+          using listener = addAbortListener(sendSignal, () => aborted.reject(sendSignal.reason));
+          // The REST client may still be waiting on a rate limit after the signal aborts.
+          const sending = Promise.resolve().then(() => {
+            sendSignal.throwIfAborted();
+            if (!row.sending) markSending.run(id);
+            return publish({ content, nonce: id.slice(0, 24) }, sendSignal);
+          });
+          await Promise.race([aborted.promise, sending]);
+          sendSignal.throwIfAborted();
           delivered.run(id);
         } catch (error) {
           if (signal.aborted) throw error;
