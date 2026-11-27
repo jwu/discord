@@ -34,8 +34,21 @@ function parseIntervalSeconds(value: unknown, setting: string): number {
   return value;
 }
 
-export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) {
-  const channels = new Map<string, ProjectChannel>();
+const discordChannelId = /^\d{17,20}$/;
+
+export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown, askChannelIds?: unknown) {
+  const subscriptionsByChannel = new Map<string, ProjectChannel>();
+  const askChannels = new Set<string>();
+  if (askChannelIds !== undefined) {
+    if (!Array.isArray(askChannelIds)) throw new Error("DISCORD_ASK_CHANNELS 必须是 Discord 频道 ID 数组");
+    for (const id of askChannelIds) {
+      if (typeof id !== "string" || !discordChannelId.test(id)) {
+        throw new Error("DISCORD_ASK_CHANNELS 必须使用字符串格式的 Discord 频道 ID");
+      }
+      if (askChannels.has(id)) throw new Error("DISCORD_ASK_CHANNELS 包含重复的频道 ID");
+      askChannels.add(id);
+    }
+  }
   const defaultPollIntervalSeconds = parseIntervalSeconds(Number(env.POLL_INTERVAL_SECONDS || "300"), "POLL_INTERVAL_SECONDS");
   const statePath = env.STATE_PATH || "github-discord.sqlite3";
   const stateFile = parse(statePath);
@@ -57,8 +70,9 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
   }
 
   function addChannel(id: string, subscription: unknown, feedStatePath: string, setting: string) {
-    if (!/^\d{17,20}$/.test(id)) throw new Error(`${setting} 必须使用 Discord 频道 ID`);
-    if (channels.has(id)) throw new Error(`频道 ${id} 重复配置了仓库订阅`);
+    if (!discordChannelId.test(id)) throw new Error(`${setting} 必须使用 Discord 频道 ID`);
+    if (subscriptionsByChannel.has(id)) throw new Error(`频道 ${id} 重复配置了仓库订阅`);
+    if (askChannels.has(id)) throw new Error("DISCORD_ASK_CHANNELS 不能包含已配置仓库订阅的频道");
     let values = subscription;
     let announcementTypes: ProjectChannel["announcementTypes"];
     let announcementIntervals: Map<ProjectEvent["type"], number | null> | undefined;
@@ -105,10 +119,10 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
       throw new Error(`${setting} 必须为每个频道配置至少一个有效的 owner/repo`);
     }
     const askScope = createHash("sha256").update(JSON.stringify([...repos].sort())).digest("hex");
-    channels.set(id, { repos, announcementTypes, announcementIntervals, pollIntervalSeconds, feedStatePath, askScope });
+    subscriptionsByChannel.set(id, { repos, announcementTypes, announcementIntervals, pollIntervalSeconds, feedStatePath, askScope });
   }
 
-  if (channelRepos === undefined && !subscriptionsFile && (legacyChannel || legacyRepos || !subscriptions)) {
+  if (channelRepos === undefined && !subscriptionsFile && (legacyChannel || legacyRepos)) {
     if (!legacyChannel || !legacyRepos) throw new Error("请同时设置 DISCORD_CHANNEL_ID 和 GITHUB_REPOS");
     addChannel(legacyChannel, legacyRepos.split(","), statePath, "DISCORD_CHANNEL_ID / GITHUB_REPOS");
   }
@@ -121,8 +135,8 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
     }
   }
   if (channelRepos !== undefined) {
-    if (!channelRepos || typeof channelRepos !== "object" || Array.isArray(channelRepos) || Object.keys(channelRepos).length === 0) {
-      throw new Error(`${setting} 必须提供以频道 ID 为键的非空 JSON 对象`);
+    if (!channelRepos || typeof channelRepos !== "object" || Array.isArray(channelRepos)) {
+      throw new Error(`${setting} 必须提供以频道 ID 为键的 JSON 对象`);
     }
     for (const [id, subscription] of Object.entries(channelRepos)) {
       const channelStatePath = id === legacyChannel || statePath === ":memory:" ? statePath
@@ -130,9 +144,12 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
       addChannel(id, subscription, channelStatePath, setting);
     }
   }
-  if (legacyChannel && !channels.has(legacyChannel)) {
+  if (legacyChannel && !subscriptionsByChannel.has(legacyChannel)) {
     throw new Error(`${setting} 必须包含 DISCORD_CHANNEL_ID 指定的原频道，才能沿用 STATE_PATH`);
   }
+  if (!subscriptionsByChannel.size && !askChannels.size) {
+    throw new Error("请在 DISCORD_CHANNEL_REPOS 或 DISCORD_ASK_CHANNELS 中配置至少一个频道");
+  }
 
-  return channels;
+  return { subscriptions: subscriptionsByChannel, askChannels };
 }

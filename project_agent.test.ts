@@ -44,7 +44,7 @@ async function withAgent(statePath: string, responses: FauxResponseStep[], run: 
 
 function githubQuestion(sessionKey: string, repo: string, signal = AbortSignal.timeout(5_000)) {
   return {
-    sessionKey, requestId: sessionKey, question: `Look up #1 in ${repo}`,
+    mode: "repository" as const, sessionKey, requestId: sessionKey, question: `Look up #1 in ${repo}`,
     snapshot: { fetchedAt, repositories: [{ repo, events: [] }, { repo: "another/private", events: [] }] },
     repos: [repo], replyHistory: [], signal,
   };
@@ -419,6 +419,7 @@ test("message requests deduplicate across restart and keep messages and users se
   const directory = await mkdtemp(join(tmpdir(), "discord-ask-"));
   const statePath = join(directory, "agent.sqlite3");
   const request = {
+    mode: "repository" as const,
     sessionKey: "guild:channel:user:scope:message-1",
     requestId: "message-1",
     question: "What's new?",
@@ -446,6 +447,52 @@ test("message requests deduplicate across restart and keep messages and users se
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("general ask persists and replays only the question and history with no GitHub snapshot or tools", async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-ask-general-"));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const statePath = join(directory, "agent.sqlite3");
+  const started = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const request = {
+    mode: "general" as const,
+    sessionKey: "guild:channel:user:general:question", requestId: "question", question: "请解释递归。",
+    replyHistory: [{ authorType: "bot" as const, authorId: "bot", messageId: "prior", content: "前文介绍了函数。" }],
+    signal: AbortSignal.timeout(10_000),
+  };
+  let gets = 0;
+  const github = { fetcher: async () => { gets++; return Response.json(fakeIssue(1)); } };
+  await withAgent(statePath, [async (context, _options, _state, model) => {
+    assert.equal(model.id, modelRefs.ask.modelId);
+    const input = context.messages.findLast(({ role }) => role === "user")?.content;
+    assert.equal(typeof input, "string");
+    assert.deepEqual(JSON.parse(String(input)), { question: request.question, replyHistory: request.replyHistory });
+    const system = context.messages.filter((message) => message.role === "system");
+    assert.deepEqual(system.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
+    assert.match(JSON.stringify(system), /本频道无法查询或核实 GitHub/);
+    started.resolve();
+    await answer.promise;
+    return fauxAssistantMessage("递归是函数调用自身。");
+  }], async (agent) => {
+    const original = agent.ask(request);
+    try {
+      await Promise.race([started.promise, original]);
+      const controller = new AbortController();
+      const replay = agent.ask({ ...request, signal: controller.signal, onCancellation: () => assert.fail("replay canceled the original") });
+      const canceledReplay = assert.rejects(replay, { name: "AbortError" });
+      await assert.rejects(agent.ask({ ...request, requestId: "same-session-busy" }), ConversationBusy);
+      controller.abort();
+      await canceledReplay;
+    } finally {
+      answer.resolve();
+      assert.equal(await original, "递归是函数调用自身。");
+    }
+  }, github);
+  await withAgent(statePath, [() => assert.fail("a settled general request must replay from SQLite")], async (agent) => {
+    assert.equal(await agent.ask(request), "递归是函数调用自身。");
+  }, github);
+  assert.equal(gets, 0);
 });
 
 test("stores independent keyed sessions and replaces a missing legacy conversation without affecting other keys", async ({ mock }) => {
@@ -479,6 +526,7 @@ test("stores independent keyed sessions and replaces a missing legacy conversati
 
     await withAgent(statePath, [fauxAssistantMessage("Recovered"), fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
       const request = {
+        mode: "repository" as const,
         question: "What changed?",
         repos: ["owner/project"],
         snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
@@ -580,6 +628,7 @@ test("the shared agent announces only new events and retries a saved Discord sen
       try {
         await feed.tick(snapshot, signal);
         assert.equal(await agent.ask({
+          mode: "repository",
           sessionKey: "guild:channel:user:scope:message-2",
           requestId: "message-2",
           question: "What changed?",
@@ -813,7 +862,7 @@ test("array subscriptions to the same repository generate independent announceme
   const channels = ["123456789012345678", "123456789012345679"];
   const repo = "owner/project";
   const signal = AbortSignal.timeout(10_000);
-  const subscriptions = projectChannels({ STATE_PATH: ":memory:" }, { [channels[0]]: [repo], [channels[1]]: [repo] });
+  const { subscriptions } = projectChannels({ STATE_PATH: ":memory:" }, { [channels[0]]: [repo], [channels[1]]: [repo] });
   const outputs: { content: string; nonce: string }[] = [];
   await withAgent(":memory:", [expectFreshSummary("announce", "one", "first"), expectFreshSummary("announce", "one", "second")], async (agent) => {
     for (const [channelId, { repos, feedStatePath }] of subscriptions) {
@@ -1945,11 +1994,11 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
   const legacy = "123456789012345678";
   const extra = "123456789012345679";
   const env = { DISCORD_CHANNEL_ID: legacy, GITHUB_REPOS: "Owner/Legacy", STATE_PATH: "/state/feed.sqlite3" };
-  const subscriptions = projectChannels({
+  const { subscriptions } = projectChannels({
     ...env,
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [extra]: [" Owner/Extra ", "owner/extra", "owner/shared"] }),
   });
-  assert.deepEqual(subscriptions.get(legacy), projectChannels(env).get(legacy));
+  assert.deepEqual(subscriptions.get(legacy), projectChannels(env).subscriptions.get(legacy));
   assert.equal(subscriptions.get(legacy)?.feedStatePath, "/state/feed.sqlite3");
   assert.equal(subscriptions.get(extra)?.feedStatePath, `/state/feed.${extra}.sqlite3`);
   assert.deepEqual(subscriptions.get(extra)?.repos, ["owner/extra", "owner/shared"]);
@@ -1957,11 +2006,11 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
     ...env,
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [extra]: ["owner/shared", "owner/extra"] }),
   });
-  assert.equal(subscriptions.get(extra)?.askScope, reordered.get(extra)?.askScope);
-  const filtered = projectChannels({}, { [extra]: { repos: ["owner/extra", "owner/shared"], events: ["issues", "issues"] } });
-  assert.equal(filtered.get(extra)?.askScope, subscriptions.get(extra)?.askScope);
-  assert.deepEqual(filtered.get(extra)?.announcementTypes, ["IssuesEvent"]);
-  const paused = (events: unknown) => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).get(extra);
+  assert.equal(subscriptions.get(extra)?.askScope, reordered.subscriptions.get(extra)?.askScope);
+  const filtered = projectChannels({}, { [extra]: { repos: ["owner/extra", "owner/shared"], events: ["issues", "issues"] } }).subscriptions.get(extra);
+  assert.equal(filtered?.askScope, subscriptions.get(extra)?.askScope);
+  assert.deepEqual(filtered?.announcementTypes, ["IssuesEvent"]);
+  const paused = (events: unknown) => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).subscriptions.get(extra);
   assert.deepEqual(paused([])?.announcementTypes, []);
   assert.equal(paused({})?.announcementIntervals?.size, 0);
   assert.throws(() => paused(["commits"]), /events 必须是数组，支持/);
@@ -1973,7 +2022,7 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
     ...env,
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [extra]: ["owner/shared"] }),
   });
-  assert.notEqual(subscriptions.get(extra)?.askScope, narrowed.get(extra)?.askScope);
+  assert.notEqual(subscriptions.get(extra)?.askScope, narrowed.subscriptions.get(extra)?.askScope);
   assert.throws(() => projectChannels({
     ...env,
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [legacy]: ["owner/shared"] }),
@@ -2001,12 +2050,12 @@ test("channel poll intervals accept overrides and fall back to the global interv
       [slowest]: { repos, pollIntervalSeconds: 2_147_483 },
     }),
   };
-  const routes = projectChannels(env);
+  const { subscriptions: routes } = projectChannels(env);
   for (const id of [legacy, array, object]) assert.equal(routes.get(id)?.pollIntervalSeconds, 120);
   assert.equal(routes.get(fastest)?.pollIntervalSeconds, 60);
   assert.equal(routes.get(slowest)?.pollIntervalSeconds, 2_147_483);
-  assert.equal(projectChannels({}, { [array]: repos }).get(array)?.pollIntervalSeconds, 300);
-  assert.equal(projectChannels({ DISCORD_CHANNEL_ID: legacy, GITHUB_REPOS: "owner/legacy" }).get(legacy)?.pollIntervalSeconds, 300);
+  assert.equal(projectChannels({}, { [array]: repos }).subscriptions.get(array)?.pollIntervalSeconds, 300);
+  assert.equal(projectChannels({ DISCORD_CHANNEL_ID: legacy, GITHUB_REPOS: "owner/legacy" }).subscriptions.get(legacy)?.pollIntervalSeconds, 300);
 });
 
 test("channel poll intervals reject invalid JSON values and unknown subscription fields", () => {
@@ -2229,7 +2278,7 @@ test("settings.json supplies subscriptions, native JSON values, and model creden
     assert.equal(env.POLL_INTERVAL_SECONDS, "60");
     assert.equal(env.ANNOUNCEMENT_MAX_AGE_MINUTES, "75");
     assert.equal(env.MAGPIE_ALLOW_UNLISTED_MODEL, "false");
-    const routes = projectChannels(env, channelRepos);
+    const { subscriptions: routes } = projectChannels(env, channelRepos);
     const route = routes.get(channel);
     assert.deepEqual(route?.repos, ["owner/project", "owner/shared"]);
     assert.deepEqual(route?.announcementTypes, ["PullRequestEvent"]);
@@ -2269,7 +2318,7 @@ test("a subscription file supplies the routes while retaining the existing chann
       [existing]: ["owner/current", "owner/shared"],
       [additional]: { repos: ["owner/shared", "owner/other"], pollIntervalSeconds: 180 },
     }, null, 2));
-    const routes = projectChannels(env);
+    const { subscriptions: routes } = projectChannels(env);
     assert.deepEqual([...routes.keys()], [existing, additional]);
     assert.deepEqual(routes.get(existing)?.repos, ["owner/current", "owner/shared"]);
     assert.equal(routes.get(existing)?.feedStatePath, env.STATE_PATH);
@@ -2292,7 +2341,7 @@ test("overlapping and disjoint subscriptions isolate repository routing and even
   const shared = "owner/shared";
   const privateRepo = "owner/private";
   const isolatedRepo = "owner/isolated";
-  const routes = projectChannels({ STATE_PATH: join(directory, "feed.sqlite3") }, {
+  const { subscriptions: routes } = projectChannels({ STATE_PATH: join(directory, "feed.sqlite3") }, {
     [first]: [shared, privateRepo],
     [second]: { repos: [shared], events: ["issues", "push"] },
     [paused]: { repos: [shared], events: [] },
@@ -2354,7 +2403,7 @@ test("staggered channel polls fetch normalized shared repositories once and rout
   const shared = "owner/shared";
   const fastRepo = "owner/fast";
   const slowRepo = "owner/slow";
-  const routes = projectChannels({ STATE_PATH: ":memory:" }, {
+  const { subscriptions: routes } = projectChannels({ STATE_PATH: ":memory:" }, {
     [fast]: { repos: [" Owner/Shared ", shared, "OWNER/FAST", fastRepo], events: ["push"], pollIntervalSeconds: 60 },
     [slow]: { repos: ["OWNER/SHARED", slowRepo], events: ["push", "issues"], pollIntervalSeconds: 90 },
   });
@@ -2639,7 +2688,7 @@ test("GitHub comments retain their targets and only opted-in created comments ar
 
   const defaultChannel = "123456789012345678";
   const commentChannel = "123456789012345679";
-  const subscriptions = projectChannels({ STATE_PATH: ":memory:" }, {
+  const { subscriptions } = projectChannels({ STATE_PATH: ":memory:" }, {
     [defaultChannel]: [repo],
     [commentChannel]: { repos: [repo], events: ["issue_comment", "pull_request_review_comment", "commit_comment"] },
   });

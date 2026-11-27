@@ -10,6 +10,7 @@ type QuestionChannel = { threadParentId?: string | null; sendTyping(): Promise<u
 type MentionOptions = {
   guildId: string;
   subscriptions: ReadonlyMap<string, Pick<ProjectChannel, "repos" | "askScope">>;
+  askChannels: ReadonlySet<string>;
   shutdown: AbortSignal;
   fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number): Promise<ProjectSnapshot>;
   ask: Awaited<ReturnType<typeof openProjectAgent>>["ask"];
@@ -35,18 +36,20 @@ async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSig
 type PendingQuestion = { verification?: Promise<boolean> };
 
 export function createMentionHandler(
-  { guildId, subscriptions, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError }:
+  { guildId, subscriptions, askChannels, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError }:
     MentionOptions & { fetchMessage: FetchMessage; findCachedMessage?: (channelId: string, messageId: string) => ReplyMessage | undefined },
 ) {
   const pending = new Map<string, PendingQuestion>();
   return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
     if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
-    const subscriptionId = channel.threadParentId === undefined ? message.channelId : channel.threadParentId;
-    const subscription = subscriptionId && subscriptions.get(subscriptionId);
-    if (!subscription) return;
+    const channelId = channel.threadParentId === undefined ? message.channelId : channel.threadParentId;
+    if (!channelId) return;
+    const subscription = subscriptions.get(channelId);
+    if (!subscription && !askChannels.has(channelId)) return;
 
     const text = stripBotMention(message.content, botId);
     const mentioned = text !== message.content;
+    if (!subscription && !mentioned) return;
     const referenceId = mentioned ? undefined : replyTargetId(message);
     if (!mentioned && (!referenceId || referenceId === message.id)) return;
     let firstReply = referenceId ? findCachedMessage?.(message.channelId, referenceId) : undefined;
@@ -72,7 +75,9 @@ export function createMentionHandler(
       }
 
       if (!question) {
-        await sendDiscordReply(channel.sendPart, "请 @ Bot 或回复 Bot 的消息，并写上你的问题。", shutdown);
+        await sendDiscordReply(channel.sendPart, subscription
+          ? "请 @ Bot 或回复 Bot 的消息，并写上你的问题。"
+          : "请 @ Bot 并写上你的问题。", shutdown);
         return;
       }
       let blocker = previous ?? pending.get(pendingKey);
@@ -106,14 +111,16 @@ export function createMentionHandler(
       try {
         let answer: string;
         try {
-          const [snapshot, replyHistory] = await Promise.all([
-            fetchActivity(subscription.repos, deadline, 30),
+          const [mode, replyHistory] = await Promise.all([
+            subscription
+              ? fetchActivity(subscription.repos, deadline, 30).then((snapshot) => ({ mode: "repository" as const, snapshot, repos: subscription.repos }))
+              : { mode: "general" as const },
             readReplyHistory(message, botId, fetchMessage, historyDeadline, firstReply),
           ]);
           deadline.throwIfAborted();
-          const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
+          const sessionKey = `${guildId}:${pendingKey}:${subscription?.askScope ?? "general"}:${message.id}`;
           answer = await ask({
-            sessionKey, requestId: message.id, question, snapshot, replyHistory, repos: subscription.repos, signal: deadline,
+            ...mode, sessionKey, requestId: message.id, question, replyHistory, signal: deadline,
             onCancellation: (stop) => {
               const confirmed = confirmCancellation(stop, shutdown, onError).finally(release);
               const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);

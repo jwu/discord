@@ -21,6 +21,7 @@
 !prompts/
 prompts/*
 !prompts/ask.md
+!prompts/ask-general.md
 !prompts/announce.md
 !prompts/digest.md
 !deploy/

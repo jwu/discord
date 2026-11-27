@@ -103,6 +103,44 @@ test("config validation reuses channel parsing and restricts both database paths
   }
 });
 
+test("validates ask-only and mixed channels without requiring an unused feed path", async (context) => {
+  const path = join(tempDir(context), "fake-config");
+  const askId = "123456789012345680";
+  const feedId = "123456789012345679";
+  const askOnly = { ...validSettings, DISCORD_CHANNEL_REPOS: undefined, STATE_PATH: undefined, DISCORD_ASK_CHANNELS: [askId] };
+  const check = (settings: Record<string, unknown>) => {
+    writeFileSync(path, JSON.stringify(settings));
+    return checkSettings(path);
+  };
+
+  const { channels } = await check(askOnly);
+  assert.deepEqual(channels.askChannels, new Set([askId]));
+  assert.equal(channels.subscriptions.size, 0);
+  assert.equal((await check({ ...askOnly, DISCORD_CHANNEL_REPOS: {} })).channels.subscriptions.size, 0);
+  const mixed = await check({ ...validSettings, DISCORD_ASK_CHANNELS: [askId] });
+  assert.deepEqual([...mixed.channels.subscriptions.keys()], [feedId]);
+  assert.deepEqual([...mixed.channels.askChannels], [askId]);
+  await assert.rejects(check({ ...askOnly, DISCORD_ASK_STATE_PATH: undefined }), /DISCORD_ASK_STATE_PATH/);
+  await assert.rejects(check({ ...validSettings, STATE_PATH: undefined, DISCORD_ASK_CHANNELS: [askId] }), /STATE_PATH/);
+  for (const value of [null, askId, [Number(askId)], ["short"], [` ${askId}`], [askId, askId], []]) {
+    await assert.rejects(check({ ...askOnly, DISCORD_ASK_CHANNELS: value }), /DISCORD_ASK_CHANNELS/);
+  }
+  await assert.rejects(check({ ...askOnly, DISCORD_ASK_CHANNELS: undefined }), /DISCORD_ASK_CHANNELS/);
+  await assert.rejects(check({ ...validSettings, DISCORD_ASK_CHANNELS: [feedId] }), /DISCORD_ASK_CHANNELS/);
+  await assert.rejects(check({ ...askOnly, DISCORD_CHANNEL_REPOS: { [feedId]: { repos: [], events: [] } } }), /DISCORD_CHANNEL_REPOS/);
+});
+
+test("an ask-only configuration skips feed migration before inspecting the shared path", async (context) => {
+  const directory = tempDir(context);
+  const path = join(directory, "fake-config");
+  mkdirSync(join(directory, "github-discord.sqlite3"));
+  writeFileSync(path, JSON.stringify({
+    ...validSettings, DISCORD_CHANNEL_REPOS: undefined, DISCORD_ASK_CHANNELS: ["123456789012345680"],
+  }));
+  await migrateFeed(path, 0n, directory);
+  assert.deepEqual(readdirSync(directory).sort(), ["fake-config", "github-discord.sqlite3"]);
+});
+
 test("config validation accepts all three spellings of a message database path", async (context) => {
   const path = join(tempDir(context), "fake-config");
   for (const filename of ["questions", "questions.sqlite3", "questions.messages.sqlite3"]) {
@@ -291,7 +329,11 @@ test("deployment isolates immediate and digest data from a shared production fee
   const allChannels = [channelA, channelB, removedChannel];
   const legacySubscriptions = join(directory, "legacy-channels.json");
   writeFileSync(legacySubscriptions, JSON.stringify(Object.fromEntries(allChannels.map((channel) => [channel, subscriptions]))));
-  const candidate = { ...validSettings, DISCORD_CHANNEL_REPOS: { [channelA]: subscriptions, [channelB]: subscriptions } };
+  const candidate = {
+    ...validSettings,
+    DISCORD_CHANNEL_REPOS: { [channelA]: subscriptions, [channelB]: subscriptions },
+    DISCORD_ASK_CHANNELS: [removedChannel],
+  };
   const snapshot = (events: ProjectEvent[] = []) => ({ fetchedAt: at, repositories: [{ repo: projectRepo, events }] });
   const marker = (channel: string) => `private-feed-payload-${channel}`;
   let now = start;
@@ -299,7 +341,7 @@ test("deployment isolates immediate and digest data from a shared production fee
     now = start;
     const subscription = projectChannels({
       STATE_PATH: source, DISCORD_CHANNEL_ID: channelId, DISCORD_CHANNEL_REPOS_FILE: legacySubscriptions,
-    }).get(channelId)!;
+    }).subscriptions.get(channelId)!;
     assert.equal(subscription.feedStatePath, source);
     let digestAttempts = 0;
     const feed = openProjectFeed({
@@ -338,7 +380,8 @@ test("deployment isolates immediate and digest data from a shared production fee
   assert.equal(existsSync(join(directory, `github-discord.${removedChannel}.sqlite3`)), false);
   assert.deepEqual(readFileSync(source), original);
   for (const channel of allChannels) assert.doesNotMatch(result.stdout + result.stderr, new RegExp(marker(channel)));
-  for (const [channelId, subscription] of projectChannels({ STATE_PATH: source }, candidate.DISCORD_CHANNEL_REPOS)) {
+  const { subscriptions: feedChannels } = projectChannels({ STATE_PATH: source }, candidate.DISCORD_CHANNEL_REPOS, candidate.DISCORD_ASK_CHANNELS);
+  for (const [channelId, subscription] of feedChannels) {
     assert.match(result.stdout, new RegExp(`频道 ${channelId} 的定时汇总保留 2 个窗口、3 条事件，跳过 4 个窗口、6 条事件`));
     const path = subscription.feedStatePath;
     const bytes = readFileSync(path);
@@ -919,7 +962,7 @@ test("checkout mode is scoped and candidate validation only reports allowlisted 
   assert.equal(longPath.length, 12_805);
   env.mark("fail-validation", [
     "ERR_INVALID_PACKAGE_CONFIG /app/package.json Permission denied",
-    "EACCES DISCORD_MODEL_PROVIDER",
+    "EACCES DISCORD_MODEL_PROVIDER DISCORD_ASK_CHANNELS /app/prompts/ask-general.md",
     "OPENAI_API_KEY=ghp_fake_validation_token /state/ghp_fake_validation_token hidden-diagnostic-details",
     "/app/LocalFixtureCredential42 ERR_LOCAL_FIXTURE_SECRET",
     longPath,
@@ -931,8 +974,8 @@ test("checkout mode is scoped and candidate validation only reports allowlisted 
   assert.equal(env.read("validation-modes"), "700 600 600");
   const diagnostic = result.stderr.match(/^候选镜像校验诊断：(.+)$/m)?.[1];
   assert.deepEqual(diagnostic?.split("、").sort(), [
-    "ERR_INVALID_PACKAGE_CONFIG", "EACCES", "Permission denied", "OPENAI_API_KEY", "DISCORD_MODEL_PROVIDER",
-    "/app/package.json", "（涉及 /app 下其他文件）", "（涉及 /state 下其他文件）",
+    "ERR_INVALID_PACKAGE_CONFIG", "EACCES", "Permission denied", "OPENAI_API_KEY", "DISCORD_MODEL_PROVIDER", "DISCORD_ASK_CHANNELS",
+    "/app/package.json", "/app/prompts/ask-general.md", "（涉及 /app 下其他文件）", "（涉及 /state 下其他文件）",
   ].sort());
   assert.match(result.stderr, /候选镜像配置校验失败/);
   assert.doesNotMatch(result.stdout + result.stderr, /private-output-marker|fake-log\.invalid|private-url-path|ghp_fake_validation_token|hidden-diagnostic-details|LocalFixtureCredential42|ERR_LOCAL_FIXTURE_SECRET|longtail|(?:x\/){12}/);

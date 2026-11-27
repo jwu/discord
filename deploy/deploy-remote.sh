@@ -204,13 +204,13 @@ const literals = [
   "Permission denied", "Cannot find module", "SyntaxError", "TypeError",
   "Operation not permitted", "No such file or directory", "Read-only file system",
   // Keys named by check_settings.ts or readBotModelSettings().
-  "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "DISCORD_CHANNEL_REPOS", "STATE_PATH", "DISCORD_ASK_STATE_PATH",
+  "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "DISCORD_CHANNEL_REPOS", "DISCORD_ASK_CHANNELS", "STATE_PATH", "DISCORD_ASK_STATE_PATH",
   "POLL_INTERVAL_SECONDS", "ANNOUNCEMENT_MAX_AGE_MINUTES", "DISCORD_MODEL_PROVIDER", "DISCORD_ASK_MODEL",
   "DISCORD_ANNOUNCE_MODEL", "DISCORD_DIGEST_MODEL", "OPENAI_API_KEY", "MAGPIE_BASE_URL",
 ];
 const files = [
   "/app/package.json", "/app/package-lock.json", "/app/check_settings.ts", "/app/project_prompts.ts",
-  "/app/prompts/ask.md", "/app/prompts/announce.md", "/app/prompts/digest.md", "/run/discord-bot/settings.json",
+  "/app/prompts/ask.md", "/app/prompts/ask-general.md", "/app/prompts/announce.md", "/app/prompts/digest.md", "/run/discord-bot/settings.json",
 ];
 const directories = [
   ["/app/", "（涉及 /app 下其他文件）"],

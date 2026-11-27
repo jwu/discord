@@ -52,7 +52,7 @@ function generationSessionKey(generation: SummaryGeneration) {
   return generation.kind === "announce" ? `announce:batch:${batchId}:${attempt}` : `digest:${generation.channelId}:${batchId}:${attempt}`;
 }
 export type ReplyHistoryEntry = { authorType: "user" | "bot"; authorId: string; messageId: string; content: string };
-type AskInput = { question: string; githubSnapshot: ProjectSnapshot; replyHistory: ReplyHistoryEntry[] };
+type AskInput = { question: string; replyHistory: ReplyHistoryEntry[]; githubSnapshot?: ProjectSnapshot };
 type AnnouncementInput = { repository: string; newEvents: ProjectEvent[] };
 type DigestInput = {
   eventType: ProjectEvent["type"];
@@ -62,12 +62,10 @@ type DigestInput = {
 type AskRequest = AgentRequest & {
   sessionKey: string;
   question: string;
-  snapshot: ProjectSnapshot;
   replyHistory: ReplyHistoryEntry[];
-  repos: readonly string[];
   // Lets the caller report the deadline before the conversation confirms it is idle.
   onCancellation?(stop: () => Promise<void>): void;
-};
+} & ({ mode: "repository"; snapshot: ProjectSnapshot; repos: readonly string[] } | { mode: "general" });
 export type SummarizeRequest = BatchRequest & {
   repo: string;
   events: ProjectEvent[];
@@ -188,12 +186,12 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     sessionKey: string;
     input: AskInput | AnnouncementInput | DigestInput;
     purpose: ProjectPurpose;
-    ask?: Pick<AskRequest, "repos" | "onCancellation">;
+    ask?: Pick<AskRequest, "onCancellation"> & { repos?: readonly string[] };
   }) {
     const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
     const configuration = {
-      model: modelRefs[purpose], instructions: projectInstructions(prompts, purpose),
-      extensions: ask ? [extension] : [], tools: ask ? tools : [],
+      model: modelRefs[purpose === "ask-general" ? "ask" : purpose], instructions: projectInstructions(prompts, purpose),
+      extensions: ask?.repos ? [extension] : [], tools: ask?.repos ? tools : [],
     };
     const id = await root.commit(async (tx) => {
       const session = await tx.doc(SessionConversation, sessionKey, null);
@@ -208,7 +206,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       }
       const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
       // A reattached batch keeps the configuration stored with its attempt.
-      if (purpose !== "ask") await configure(tx, id, configuration);
+      if (!ask) await configure(tx, id, configuration);
       session.id = id;
       return id;
     }, context);
@@ -217,19 +215,23 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     const draft: SubmissionDraft = { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(input) };
     const lifetime = new AbortController();
     let scope: GitHubAskScope | undefined;
+    let admittedSubmissionId: SubmissionId | undefined;
     try {
       let submission;
       if (ask) {
-        const repos = new Set(ask.repos.map((repo) => repo.toLowerCase()));
+        const repos = ask.repos && new Set(ask.repos.map((repo) => repo.toLowerCase()));
         const submissionId = await conversation.commit(async (tx) => {
           const existing = await tx.submissionByRequest(id, requestId);
           if (existing) return existing.id;
           const submissionId = await conversation.admit(tx, draft);
           await configure(tx, id, configuration);
           signal.throwIfAborted();
-          // The run can start on publication, before commit() returns to this caller.
-          scope = { submissionId, repos, signal: AbortSignal.any([signal, lifetime.signal]), gets: 0 };
-          scopes.set(id, scope);
+          admittedSubmissionId = submissionId;
+          if (repos) {
+            // The run can start on publication, before commit() returns to this caller.
+            scope = { submissionId, repos, signal: AbortSignal.any([signal, lifetime.signal]), gets: 0 };
+            scopes.set(id, scope);
+          }
           return submissionId;
         }, context);
         submission = await harness.submission(submissionId, context);
@@ -241,8 +243,8 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       signal.throwIfAborted();
       return await conversation.commit((tx) => summaryText(tx, result), context);
     } catch (error) {
-      if (signal.aborted && scope) {
-        const { submissionId } = scope;
+      if (signal.aborted && admittedSubmissionId !== undefined) {
+        const submissionId = admittedSubmissionId;
         const stop = () => stopAsk(id, submissionId);
         if (ask?.onCancellation) ask.onCancellation(stop);
         else await stop();
@@ -263,12 +265,16 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
   }
 
   return {
-    ask: ({ question, snapshot, replyHistory, repos, onCancellation, ...request }: AskRequest) => run({
-      ...request,
-      input: { question, githubSnapshot: snapshot, replyHistory },
-      purpose: "ask",
-      ask: { repos, onCancellation },
-    }),
+    ask: (request: AskRequest) => {
+      const { question, replyHistory, onCancellation } = request;
+      const repository = request.mode === "repository";
+      return run({
+        ...request,
+        input: repository ? { question, githubSnapshot: request.snapshot, replyHistory } : { question, replyHistory },
+        purpose: repository ? "ask" : "ask-general",
+        ask: { repos: repository ? request.repos : undefined, onCancellation },
+      });
+    },
     summarize: ({ repo, events, batchId, attempt, ...request }: SummarizeRequest) => run({
       ...request,
       sessionKey: generationSessionKey({ kind: "announce", batchId, attempt }),

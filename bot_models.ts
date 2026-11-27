@@ -2,9 +2,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import type { ProjectPurpose } from "./project_prompts.ts";
-
-export type BotModelRefs = Record<ProjectPurpose, ModelRef>;
+export type BotModelRefs = Record<"ask" | "announce" | "digest", ModelRef>;
 
 const localMagpie = "http://127.0.0.1:3425/v1";
 
@@ -66,10 +64,14 @@ export function readBotModelSettings(env: NodeJS.ProcessEnv) {
   };
 }
 
-export async function configureBotModels(env = process.env, fetcher = fetch) {
+export async function configureBotModels(env = process.env, fetcher = fetch, includeAnnouncementModels = true) {
   const settings = readBotModelSettings(env);
   const { providerId, modelRefs, apiKey } = settings;
-  const selectedIds = new Set(Object.values(modelRefs).map(({ modelId }) => modelId));
+  const selectedIds = new Set([modelRefs.ask.modelId]);
+  if (includeAnnouncementModels) {
+    selectedIds.add(modelRefs.announce.modelId);
+    selectedIds.add(modelRefs.digest.modelId);
+  }
   const models = createModels();
 
   if (providerId === "openai") {

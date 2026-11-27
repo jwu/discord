@@ -12,7 +12,7 @@ function statePathIsValid(path: string) {
 }
 
 export async function checkSettings(path: string) {
-  const { env, channelRepos } = (() => {
+  const { env, channelRepos, askChannels } = (() => {
     try {
       return readBotSettings(path);
     } catch {
@@ -23,13 +23,14 @@ export async function checkSettings(path: string) {
   if (!/^\d{17,20}$/.test(env.DISCORD_GUILD_ID?.trim() ?? "")) throw new Error("DISCORD_GUILD_ID 必须是 Discord ID");
   const channels = (() => {
     try {
-      return projectChannels(env, channelRepos);
+      return projectChannels(env, channelRepos, askChannels);
     } catch {
-      throw new Error("DISCORD_CHANNEL_REPOS 订阅配置无效");
+      throw new Error("DISCORD_CHANNEL_REPOS 或 DISCORD_ASK_CHANNELS 频道配置无效");
     }
   })();
   const sharedFeedPath = env.STATE_PATH ?? "";
-  if (!statePathIsValid(sharedFeedPath) || [...channels.values()].some(({ feedStatePath }) => !statePathIsValid(feedStatePath))) {
+  if (channels.subscriptions.size && (!statePathIsValid(sharedFeedPath) ||
+    [...channels.subscriptions.values()].some(({ feedStatePath }) => !statePathIsValid(feedStatePath)))) {
     throw new Error("STATE_PATH 和频道播报路径必须是 /state/ 下的绝对文件路径");
   }
   const askStatePath = env.DISCORD_ASK_STATE_PATH ?? "";

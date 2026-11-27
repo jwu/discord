@@ -28,19 +28,21 @@ function reportStartupError(error: unknown) {
 }
 
 async function main() {
-  const { env, channelRepos } = readBotSettings(process.argv[2]);
+  const settings = readBotSettings(process.argv[2]);
+  const { env } = settings;
   const token = required(env, "DISCORD_BOT_TOKEN");
   const guildId = required(env, "DISCORD_GUILD_ID");
   if (!/^\d{17,20}$/.test(guildId)) throw new Error("DISCORD_GUILD_ID 必须是 Discord ID");
-  const subscriptions = projectChannels(env, channelRepos);
+  const { subscriptions, askChannels } = projectChannels(env, settings.channelRepos, settings.askChannels);
   const announcementMaxAgeMinutes = env.ANNOUNCEMENT_MAX_AGE_MINUTES ? Number(env.ANNOUNCEMENT_MAX_AGE_MINUTES) : undefined;
   if (announcementMaxAgeMinutes !== undefined && (!Number.isSafeInteger(announcementMaxAgeMinutes) || announcementMaxAgeMinutes < 1)) {
     throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
   }
   const githubToken = env.GITHUB_TOKEN?.trim();
   const prompts = loadProjectPrompts(console.log);
-  const { models, modelRefs } = await configureBotModels(env);
-  console.log(`模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}`);
+  const { models, modelRefs } = await configureBotModels(env, fetch, subscriptions.size > 0);
+  const askModel = `模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId}`;
+  console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
   const agent = await openProjectAgent({ models, modelRefs, prompts, statePath, github: { token: githubToken } });
   console.log(`Pi Durable SQLite 路径为 ${statePath}`);
@@ -48,7 +50,6 @@ async function main() {
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
   });
-  const publishAnnouncement = createAnnouncementPublisher(client.rest);
   const shutdown = new AbortController();
   let pollTask: Promise<void> | undefined;
 
@@ -64,6 +65,7 @@ async function main() {
   const finishQuestions = listenForQuestions(client, {
     guildId,
     subscriptions,
+    askChannels,
     shutdown: shutdown.signal,
     fetchActivity,
     ask: agent.ask,
@@ -74,24 +76,30 @@ async function main() {
   client.once(Events.ClientReady, async (ready) => {
     if (shutdown.signal.aborted) return;
     try {
-      const channels = await Promise.all([...subscriptions].map(async ([channelId, subscription]) => {
+      const channelIds = [...subscriptions.keys(), ...askChannels];
+      const channels = await Promise.all(channelIds.map(async (channelId) => {
         const channel = await ready.channels.fetch(channelId);
         if (!channel?.isSendable() || channel.isDMBased() || channel.guildId !== guildId) {
           throw new Error(`频道 ${channelId} 无法发送消息，或不属于指定服务器`);
         }
-        return { channel, subscription };
+        const subscription = subscriptions.get(channelId);
+        return subscription ? { channel, subscription } : undefined;
       }));
       if (shutdown.signal.aborted) return;
       void removeLegacyAskCommand(
         async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
         (error) => console.error(`清理旧 /ask 命令失败 (${errorName(error)})`),
       );
-      pollTask = pollActivity(channels).catch((error: unknown) => {
-        console.error(`播报循环退出 (${errorName(error)})`);
-        process.exitCode = 1;
-        stop();
-      });
-      console.log(`已连接服务器 ${guildId}，配置的播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
+      if (subscriptions.size) {
+        pollTask = pollActivity(channels.filter((channel) => channel !== undefined)).catch((error: unknown) => {
+          console.error(`播报循环退出 (${errorName(error)})`);
+          process.exitCode = 1;
+          stop();
+        });
+      } else {
+        logReady();
+      }
+      console.log(`已连接服务器 ${guildId}，配置的频道为 ${channelIds.join(", ")}`);
     } catch (error) {
       if (shutdown.signal.aborted) return;
       console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);
@@ -101,6 +109,7 @@ async function main() {
   });
 
   function pollActivity(channels: readonly { channel: SendableChannels; subscription: ProjectChannel }[]) {
+    const publishAnnouncement = createAnnouncementPublisher(client.rest);
     return runProjectPoll(channels.map(({ channel, subscription }) => ({
       channelId: channel.id,
       repos: subscription.repos,

@@ -8,7 +8,7 @@ const stringSettings = new Set([
 ]);
 
 export function readBotSettings(path: string | undefined) {
-  if (path === undefined) return { env: process.env, channelRepos: undefined };
+  if (path === undefined) return { env: process.env, channelRepos: undefined, askChannels: undefined };
 
   let content: string;
   try {
@@ -22,13 +22,22 @@ export function readBotSettings(path: string | undefined) {
   } catch {
     throw new Error("settings.json 必须是有效的 JSON");
   }
-  if (!settings || typeof settings !== "object" || Array.isArray(settings) || !("DISCORD_CHANNEL_REPOS" in settings)) {
-    throw new Error("settings.json 必须包含 DISCORD_CHANNEL_REPOS 频道订阅对象");
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+    throw new Error("settings.json 必须是 JSON 对象");
   }
 
   const env: NodeJS.ProcessEnv = {};
+  let channelRepos: unknown;
+  let askChannels: unknown;
   for (const [key, value] of Object.entries(settings)) {
-    if (key === "DISCORD_CHANNEL_REPOS") continue;
+    if (key === "DISCORD_CHANNEL_REPOS") {
+      channelRepos = value;
+      continue;
+    }
+    if (key === "DISCORD_ASK_CHANNELS") {
+      askChannels = value;
+      continue;
+    }
     if (stringSettings.has(key)) {
       if (typeof value !== "string") throw new Error(`settings.json 中的 ${key} 必须是字符串`);
       env[key] = value;
@@ -42,5 +51,5 @@ export function readBotSettings(path: string | undefined) {
       throw new Error("settings.json 包含未知的配置字段");
     }
   }
-  return { env, channelRepos: settings.DISCORD_CHANNEL_REPOS };
+  return { env, channelRepos, askChannels };
 }

@@ -28,7 +28,7 @@ function snapshot(at: number, repos: Record<string, ProjectEvent[]>) {
 
 test("object event settings accept null, enforce interval bounds, and preserve ask scope and arrays", () => {
   function route(events: unknown) {
-    return projectChannels({}, { [channelId]: { repos: [repo], events } }).get(channelId);
+    return projectChannels({}, { [channelId]: { repos: [repo], events } }).subscriptions.get(channelId);
   }
   const digest = route({ issues: 3_600, push: null, release: 60, issue_comment: 2_147_483 });
   assert.deepEqual([...digest!.announcementIntervals!], [
@@ -50,7 +50,7 @@ test("digest windows persist across restart, group each type across repositories
   const statePath = join(directory, "feed.sqlite3");
   const route = projectChannels({ STATE_PATH: ":memory:" }, {
     [channelId]: { repos: [repo, otherRepo], events: { issues: 120, release: 60, push: null } },
-  }).get(channelId)!;
+  }).subscriptions.get(channelId)!;
   const signal = AbortSignal.timeout(10_000);
   const published: string[] = [];
   let now = start;
@@ -205,7 +205,7 @@ test("a definitively rejected digest can be filtered and regenerated without mov
   const errors: string[] = [];
   let now = start;
   function openFeed(repos: string[], events: Record<string, number>) {
-    const route = projectChannels({}, { [channelId]: { repos, events } }).get(channelId)!;
+    const route = projectChannels({}, { [channelId]: { repos, events } }).subscriptions.get(channelId)!;
     return openProjectFeed({
       ...route, statePath, channelId, now: () => now,
       summarize: async () => assert.fail("unexpected immediate event"),
@@ -377,7 +377,7 @@ for (const startWithDigest of [false, true]) test(`switching ${startWithDigest ?
   const published: string[] = [];
   let now = start;
   function openFeed(digest: boolean, first = false) {
-    const route = projectChannels({}, { [channelId]: { repos: [repo], events: { push: digest ? 120 : null } } }).get(channelId)!;
+    const route = projectChannels({}, { [channelId]: { repos: [repo], events: { push: digest ? 120 : null } } }).subscriptions.get(channelId)!;
     return openProjectFeed({
       ...route, statePath, channelId, now: () => now, maxEventAgeMinutes: 1,
       summarize: async ({ events }) => {
@@ -423,7 +423,7 @@ for (const startWithDigest of [false, true]) test(`switching ${startWithDigest ?
 
 test("two channels sharing a repository keep independent digest windows", async () => {
   const otherChannel = "123456789012345679";
-  const routes = projectChannels({ STATE_PATH: ":memory:" }, {
+  const { subscriptions: routes } = projectChannels({ STATE_PATH: ":memory:" }, {
     [channelId]: { repos: [repo], events: { issues: 60 } },
     [otherChannel]: { repos: [repo], events: { issues: 120 } },
   });
@@ -742,7 +742,7 @@ test("migration preserves a saved legacy digest and its old nonce even with the 
 test("unsent immediate events age out in either event format", async () => {
   const signal = AbortSignal.timeout(10_000);
   for (const events of [["push"], { push: null }]) {
-    const route = projectChannels({ STATE_PATH: ":memory:" }, { [channelId]: { repos: [repo], events } }).get(channelId)!;
+    const route = projectChannels({ STATE_PATH: ":memory:" }, { [channelId]: { repos: [repo], events } }).subscriptions.get(channelId)!;
     const errors: string[] = [];
     const summaries: string[] = [];
     const feed = openProjectFeed({

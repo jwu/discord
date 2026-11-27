@@ -29,6 +29,7 @@ function harness(overrides: Partial<Options> = {}) {
   const handle = createMentionHandler({
     guildId: "guild",
     subscriptions: new Map([["channel", { repos: ["owner/repo"], askScope: "scope" }]]),
+    askChannels: new Set(),
     shutdown: new AbortController().signal,
     fetchActivity: async (repos, _signal, limit) => {
       activity.push({ repos, limit });
@@ -127,9 +128,33 @@ test("uses a thread's parent subscription and keeps the thread conversation and 
     "guild:channel:user:scope:parent-question", "guild:thread:user:scope:thread-question",
   ]);
   assert.deepEqual(activity.map(({ repos }) => repos), [["owner/repo"], ["owner/repo"]]);
-  assert.deepEqual(questions.map(({ repos }) => repos), [["owner/repo"], ["owner/repo"]]);
+  assert.deepEqual(questions.map((question) => question.mode === "repository" && question.repos), [["owner/repo"], ["owner/repo"]]);
   assert.deepEqual(typings, ["channel", "thread"]);
   assert.deepEqual(replies.map(({ target }) => target), ["parent-question", "thread-question"]);
+});
+
+test("ask-only threads inherit their parent and retain bounded reply history when explicitly mentioned", async () => {
+  const { receive, questions, references, activity, replies, typings } = harness({
+    askChannels: new Set(["general"]),
+    fetchMessage: async (channelId, messageId) => {
+      references.push(messageId);
+      return { ...botMessage, channelId };
+    },
+  });
+  const threadReply = { type: MessageType.Reply, channelId: "thread", reference: { ...botReference, channelId: "thread" } };
+  await receive({ ...threadReply, content: "继续问" }, "general");
+  await receive({ ...threadReply, channelId: "general" }, "unconfigured");
+  assert.deepEqual({ references, questions, replies, activity, typings }, { references: [], questions: [], replies: [], activity: [], typings: [] });
+
+  await receive({ ...threadReply, id: "thread-question", content: `<@!${botId}> 继续问` }, "general");
+  assert.deepEqual(references, [botMessage.id]);
+  assert.deepEqual(questions.map(({ signal, onCancellation, ...request }) => request), [{
+    mode: "general", sessionKey: "guild:thread:user:general:thread-question", requestId: "thread-question", question: "继续问",
+    replyHistory: [{ authorType: "bot", authorId: botId, messageId: botMessage.id, content: "Previous answer" }],
+  }]);
+  assert.deepEqual(activity, []);
+  assert.deepEqual(typings, ["thread"]);
+  assert.deepEqual(replies.map(({ target }) => target), ["thread-question"]);
 });
 
 test("GitHub tools in a thread use its parent subscription even when the question and snapshot name another repo", async () => {
@@ -278,7 +303,7 @@ test("a later mention can proceed after the five-second verification window expi
   assert.deepEqual(replies.map(({ target }) => target), ["mention"]);
 });
 
-test("a timed-out Durable request aborts the provider and holds the slot until generation ends", { timeout: 5000 }, async ({ mock, signal }) => {
+for (const askOnly of [false, true]) test(`${askOnly ? "ask-only" : "repository"} Durable timeouts abort the provider and hold the slot until generation ends`, { timeout: 5000 }, async ({ mock, signal }) => {
   const requestDeadline = new AbortController();
   const cancellationDeadline = new AbortController();
   const nativeTimeout = AbortSignal.timeout;
@@ -306,14 +331,17 @@ test("a timed-out Durable request aborts the provider and holds the slot until g
     statePath: ":memory:", models, modelRefs: { ask: model, announce: model, digest: model }, prompts: loadProjectPrompts(),
   });
   try {
-    const { receive, activity, replies } = harness({ ask: (request) => agent.ask({
-      ...request,
-      onCancellation: (stop) => request.onCancellation?.(() => {
-        const stopped = stop();
-        durableIdle.resolve(stopped);
-        return stopped;
+    const { receive, activity, replies } = harness({
+      ...(askOnly ? { subscriptions: new Map(), askChannels: new Set(["channel"]) } : {}),
+      ask: (request) => agent.ask({
+        ...request,
+        onCancellation: (stop) => request.onCancellation?.(() => {
+          const stopped = stop();
+          durableIdle.resolve(stopped);
+          return stopped;
+        }),
       }),
-    }) });
+    });
     const first = receive({ id: "first" });
     const providerSignal = await untilAborted(signal, () => started.promise);
     assert.equal(providerSignal?.aborted, false);
@@ -326,7 +354,7 @@ test("a timed-out Durable request aborts the provider and holds the slot until g
     assert.match(replies.find(({ target }) => target === "first")?.options.content ?? "", /未能及时/);
     await receive({ id: "after-wait-limit" });
     assert.match(replies.at(-1)?.options.content ?? "", /稍后/);
-    assert.equal(activity.length, 1);
+    assert.equal(activity.length, askOnly ? 0 : 1);
     assert.equal(faux.state.callCount, 1);
 
     releaseProvider.resolve();
@@ -508,7 +536,7 @@ test("passes snapshots with all repositories unavailable, no events, or partial 
       }),
     });
     await receive({ content: `<@${botId}> hello` });
-    assert.deepEqual(questions.map(({ question, snapshot }) => ({ question, repositories: snapshot.repositories })), [
+    assert.deepEqual(questions.map((input) => input.mode === "repository" && { question: input.question, repositories: input.snapshot.repositories }), [
       { question: "hello", repositories },
     ]);
     assert.equal(replies[0].options.content, "Answer");
@@ -610,6 +638,7 @@ test("uses gateway reply history and sends safe usage, busy, and error payloads 
   const finish = listenForQuestions(client, {
     guildId,
     subscriptions: new Map([[channelId, { repos: ["owner/repo"], askScope: "scope" }]]),
+    askChannels: new Set(),
     shutdown: new AbortController().signal,
     fetchActivity: async () => snapshot,
     ask: async ({ replyHistory }) => {
@@ -642,6 +671,60 @@ test("uses gateway reply history and sends safe usage, busy, and error payloads 
     assert.match(posted[2].content ?? "", /暂时无法生成回答/);
   } finally {
     answer.resolve("Done");
+    await client.destroy();
+  }
+});
+
+test("ask-only Discord gateway ignores reply pings and ordinary text before doing any work", async ({ mock }) => {
+  const client = new Client({ intents: [] });
+  const guildId = "123456789012345678";
+  const channelId = "123456789012345679";
+  const bot = { id: "123456789012345680", username: "Bot", bot: true };
+  client.user = Reflect.construct(ClientUser, [client, bot]);
+  const guild: Guild = Reflect.construct(Guild, [client, { id: guildId, unavailable: true }]);
+  client.guilds.cache.set(guild.id, guild);
+  const channel: TextChannel = Reflect.construct(TextChannel, [guild, { id: channelId, type: ChannelType.GuildText }, client]);
+  client.channels.cache.set(channel.id, channel);
+  const history = mock.method(client.rest, "get", async () => assert.fail("unexpected history lookup"));
+  const typing = mock.method(channel, "sendTyping", async () => {});
+  const activity = mock.fn(async () => snapshot);
+  const ask = mock.fn(async () => "普通问答");
+  const send = mock.method(Message.prototype, "reply", async () => ({ id: "123456789012345684" }));
+  const errors: unknown[] = [];
+  const finish = listenForQuestions(client, {
+    guildId, subscriptions: new Map(), askChannels: new Set([channelId]), shutdown: new AbortController().signal,
+    fetchActivity: activity, ask, onError: (error) => { errors.push(error); },
+  });
+  const base = {
+    channel_id: channelId, guild_id: guildId, author: { id: "123456789012345681", username: "Person" },
+    type: MessageType.Default, id: "123456789012345682", content: "你好",
+  };
+  function receive(fields: Record<string, unknown> = {}) {
+    const message: Message<true> = Reflect.construct(Message, [client, { ...base, ...fields }]);
+    client.emit(Events.MessageCreate, message);
+    return message;
+  }
+  try {
+    receive();
+    const reply = receive({
+      id: "123456789012345683", type: MessageType.Reply, mentions: [bot],
+      message_reference: { guild_id: guildId, channel_id: channelId, message_id: "123456789012345684" },
+    });
+    assert.equal(reply.mentions.users.has(bot.id), true);
+    await finish();
+    assert.equal(typing.mock.callCount(), 0);
+    assert.equal(ask.mock.callCount(), 0);
+    assert.equal(send.mock.callCount(), 0);
+
+    receive({ id: "123456789012345685", content: `<@${bot.id}> 你好` });
+    await finish();
+    assert.equal(typing.mock.callCount(), 1);
+    assert.equal(ask.mock.callCount(), 1);
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(history.mock.callCount(), 0);
+    assert.equal(activity.mock.callCount(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
     await client.destroy();
   }
 });

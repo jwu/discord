@@ -20,6 +20,7 @@
     },
     "123456789012345680": ["cli/cli", "astral-sh/uv"]
   },
+  "DISCORD_ASK_CHANNELS": ["123456789012345681"],
   "DISCORD_MODEL_PROVIDER": "magpie",
   "POLL_INTERVAL_SECONDS": 300,
   "STATE_PATH": "/state/github-discord.sqlite3",
@@ -36,7 +37,7 @@ npm start -- ./settings.test.json
 
 示例使用本机 Magpie，默认地址为 `http://127.0.0.1:3425/v1`，默认模型为 `group/workhorse`。请先启动 Magpie。使用 OpenAI 直连时，把 `DISCORD_MODEL_PROVIDER` 设为 `openai` 并提供 `OPENAI_API_KEY`。
 
-启动后，Bot 会立即轮询所有订阅频道。在配置的频道发送「@Bot 最近有哪些 PR 关闭了？」。直接回复 Bot 的答案即可续聊，关闭回复提醒也能触发。仓库首次轮询只记录基线，后续发现的新事件才会播报。
+启动后，Bot 会立即轮询所有订阅频道。在订阅频道可以发送「@Bot 最近有哪些 PR 关闭了？」。直接回复 Bot 的答案即可续聊，关闭回复提醒也能触发。仓库首次轮询只记录基线，后续发现的新事件才会播报。
 
 | 可选配置 | 用途 |
 | --- | --- |
@@ -55,7 +56,7 @@ npm start -- ./settings.test.json
 
 启动时会验证并打印各用途实际使用的模型 ID。Magpie 启动校验只读取一次模型目录。候选镜像的离线配置检查只验证模型 ID 格式。运行时失败会由当前模型的重试和待发机制处理。
 
-问答、即时播报和定时汇总的任务、风格和格式分别写在 [prompts/ask.md](prompts/ask.md)、[prompts/announce.md](prompts/announce.md) 和 [prompts/digest.md](prompts/digest.md)。提示词随镜像发布，修改后需要发新 Release。启动及候选镜像的离线配置检查都会验证三个文件可读且非空，启动日志会记录各文件的 SHA-256。安全和事实护栏由代码固定追加到每份提示词之后。
+仓库问答、普通问答、即时播报和定时汇总各有独立的提示词。提示词随镜像发布，修改后需要发新 Release。启动及候选镜像的离线配置检查都会验证四个文件可读且非空，启动日志会记录各文件的 SHA-256。安全和事实护栏由代码固定追加到每份提示词之后。 [仓库问答](prompts/ask.md) · [普通问答](prompts/ask-general.md) · [即时播报](prompts/announce.md) · [定时汇总](prompts/digest.md)
 
 播报每轮读取到期频道所订阅仓库的最近 100 条 GitHub Events，问答读取最近 30 条。高频仓库或长时间停机可能超出这个窗口，事件到达也可能延迟。问题和相关事件会发送给模型服务。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
@@ -67,11 +68,17 @@ npm start -- ./settings.test.json
 
 同一个仓库可以出现在多个频道的订阅中。Bot 合并同一轮到期的频道，共享仓库在该轮只拉取一次。各频道独立判断哪些事件需要播报。频道首次订阅仓库时先建立基线。
 
-问答只在已订阅的频道及其下属线程触发。线程沿用父频道的仓库订阅，回答发送到提问所在的频道或线程。Forum 和 Media 父频道无法订阅，因此它们下属的帖子线程也不在问答范围内。
+问答在已订阅的频道、仅问答频道及其下属线程触发。线程沿用父频道的配置，回答发送到提问所在的频道或线程。Forum 和 Media 父频道无法配置为这两类频道，因此它们下属的帖子线程也不在问答范围内。
 
 每个频道使用独立的播报 SQLite 文件。例如，`STATE_PATH` 是 `github-discord.sqlite3` 时，频道 `123456789012345680` 使用 `github-discord.123456789012345680.sqlite3`。从旧共享播报库升级时，一键部署会在最终停机并完成状态备份后自动迁移，以沿用已见事件和本频道的待发数据。 [自动迁移](docs/container-deployment.md#迁移已有播报库)
 
-每条提问使用独立会话，最多读取同一频道或线程内最近 8 条回复链消息。回答中的项目事实以最新 GitHub 快照为准。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。
+每条提问使用独立会话，最多读取同一频道或线程内最近 8 条回复链消息。订阅频道回答中的项目事实以最新 GitHub 快照或成功的问答工具结果为依据。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。
+
+### 仅问答频道
+
+在顶层添加 `"DISCORD_ASK_CHANNELS": ["1567006819166068801"]`。列表中的频道 ID 须为字符串，并且和仓库订阅频道分开。Bot 只在消息正文显式 @ 它时答复，回复自带的提醒不会触发。带 @ 的回复可以沿用回复链。仅问答频道支持普通对话，无仓库订阅、GitHub 查询或自动播报。
+
+只使用仅问答频道时，可省略 `DISCORD_CHANNEL_REPOS` 和 `STATE_PATH`。容器部署仍需提供 `/state/` 下的 `DISCORD_ASK_STATE_PATH`。v0.1.1 会拒绝 `DISCORD_ASK_CHANNELS` 字段，请将包含该字段的配置配对支持它的稳定 Release。一键回滚会使用保存的旧镜像与对应配置。
 
 ### 播报事件
 

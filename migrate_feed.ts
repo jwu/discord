@@ -119,13 +119,14 @@ function publishCopies(copies: readonly { copy: string; target: string }[]) {
 }
 
 export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, stateDirectory = "/state") {
-  const { sharedFeedPath, channels } = await checkSettings(settingsPath);
+  const { sharedFeedPath, channels: { subscriptions } } = await checkSettings(settingsPath);
+  if (!subscriptions.size) return;
   const shared = stateFilePath(stateDirectory, sharedFeedPath);
   const sourceFile = statIfPresent(shared);
   if (!sourceFile) return;
   if (!sourceFile.isFile()) throw new FeedMigrationError("共享播报库必须是普通文件");
 
-  const targets = [...channels].flatMap(([channelId, channel]) => {
+  const targets = [...subscriptions].flatMap(([channelId, channel]) => {
     const target = stateFilePath(stateDirectory, channel.feedStatePath);
     return target === shared || statIfPresent(target) ? [] : [{ channelId, target }];
   });
@@ -163,7 +164,7 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
       }
       if (hasChannel) {
         for (const { channel_id: channelId, n } of source.prepare("SELECT channel_id, count(*) AS n FROM pending_announcements GROUP BY channel_id").all()) {
-          if (typeof channelId === "string" && channels.has(channelId)) continue;
+          if (typeof channelId === "string" && subscriptions.has(channelId)) continue;
           if (typeof channelId === "string" && /^\d{17,20}$/.test(channelId)) console.log(`不迁移已移除频道 ${channelId} 的 ${n} 项待发播报`);
           else console.log(`不迁移目标频道无法确认的 ${n} 项待发播报`);
         }
