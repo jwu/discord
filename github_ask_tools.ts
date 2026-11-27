@@ -1,8 +1,8 @@
-import { awaitWithContext, withAbortSignal, type Context } from "@earendil-works/chord/context";
+import { withAbortSignal } from "@earendil-works/chord/context";
 import { defineExtension, defineTool, LiveDoc, type ConversationId, type SubmissionId } from "@earendil-works/pi-durable";
+import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
 
 const getLimit = 6;
-const responseByteLimit = 512 * 1024;
 const outputByteLimit = 24 * 1024;
 const filePageSize = 10;
 const requestTimeoutMs = 8_000;
@@ -51,36 +51,10 @@ function statusError(status: number) {
   }
 }
 
-async function readJson(body: ReadableStream<Uint8Array>, context: Context): Promise<unknown> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let bytes = 0;
-  try {
-    for (;;) {
-      const { done, value } = await awaitWithContext(reader.read(), context);
-      if (done) return JSON.parse(text + decoder.decode());
-      bytes += value.byteLength;
-      if (bytes > responseByteLimit) return;
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    void reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
 export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScope>, hostSignal: AbortSignal,
-  { token, fetcher = fetch }: { token?: string; fetcher?: typeof fetch } = {}) {
-  const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-
-  function text(value: unknown, limit: number) {
-    if (typeof value !== "string") return;
-    const safe = (token ? value.replaceAll(token, "[已隐藏]") : value)
-      .replace(/(?:[a-z][a-z\d+.-]*:\/\/|(?<![\w:/])\/\/|\bwww\.|\b(?:mailto|data|javascript):)[^\s<>"'`]+/gi, "[链接已省略]");
-    return safe.length > limit ? `${safe.slice(0, limit - 1).toWellFormed()}…` : safe.toWellFormed();
-  }
+  { token, fetcher = fetch }: GitHubRestOptions = {}) {
+  const headers = githubHeaders(token);
+  const text = (value: unknown, limit: number) => githubText(value, limit, token);
 
   function project(payload: unknown, name: ToolName, repo: string, number: number, hasNext: boolean) {
     const base = `https://github.com/${repo}`;
@@ -148,18 +122,13 @@ export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScop
         signal.throwIfAborted();
         if (scope.gets >= getLimit) return toolResult("本次问答已达到 GitHub 查询次数上限。", true);
         scope.gets++;
-        const response = await awaitWithContext(fetcher(`https://api.github.com/repos/${repository}/${path}${query}`, {
-          method: "GET", headers, redirect: "error", signal,
-        }).then((response) => {
-          if (signal.aborted) void response.body?.cancel().catch(() => {});
-          return response;
-        }), requestContext);
+        const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${repository}/${path}${query}`, headers, requestContext);
         if (!response.ok || signal.aborted || !response.body) {
-          void response.body?.cancel().catch(() => {});
+          cancelGitHubBody(response);
           signal.throwIfAborted();
           return toolResult(statusError(response.status), true);
         }
-        const payload = await readJson(response.body, requestContext);
+        const payload = await readGitHubJson(response.body, requestContext);
         signal.throwIfAborted();
         const hasNext = name === "list_pull_request_files" && /<[^>]*>\s*;\s*rel="next"(?:\s*[,;]|\s*$)/i.test(response.headers.get("link") ?? "");
         const result = project(payload, name, repository, number, hasNext);

@@ -12,6 +12,7 @@
 !discord_publish.ts
 !discord_reply.ts
 !github_ask_tools.ts
+!github_rest.ts
 !migrate_feed.ts
 !project_agent.ts
 !project_channels.ts

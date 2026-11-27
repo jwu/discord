@@ -53,11 +53,12 @@ async function main() {
   const shutdown = new AbortController();
   let pollTask: Promise<void> | undefined;
 
-  function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number) {
+  function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includePullRequestBody = false) {
     return fetchProjectActivity(repos, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       token: githubToken,
       limit,
+      includePullRequestBody,
     });
   }
 
@@ -133,7 +134,7 @@ async function main() {
       }),
     })), {
       signal: shutdown.signal,
-      fetchActivity: (repos, signal) => fetchActivity(repos, signal, 100),
+      fetchActivity: (repos, signal) => fetchActivity(repos, signal, 100, true),
       onOpenError: (channelId, error) => console.error(`频道 ${channelId} 无法打开播报状态 (${String(error)})`),
       onFetchError: (error) => console.error(`GitHub 轮询失败 (${errorName(error)})`),
       onTickError: (error) => console.error(`GitHub 播报处理失败 (${errorName(error)})`),

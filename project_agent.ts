@@ -4,6 +4,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { BotModelRefs } from "./bot_models.ts";
 import { githubAskTools, type GitHubAskScope } from "./github_ask_tools.ts";
+import { cancelGitHubBody, fetchGitHubResponse, githubHeaders, githubText, readGitHubJson, type GitHubRestOptions } from "./github_rest.ts";
 import { projectInstructions, type ProjectPrompts, type ProjectPurpose } from "./project_prompts.ts";
 
 export type ProjectEvent = {
@@ -17,6 +18,7 @@ export type ProjectEvent = {
   ref?: string;
   number?: number;
   title?: string;
+  pullRequestBody?: string;
   merged?: boolean;
   tag?: string;
   commentBody?: string;
@@ -33,11 +35,11 @@ export type ProjectSnapshot = {
 
 type AgentOptions = {
   statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts;
-  github?: Parameters<typeof githubAskTools>[2];
+  github?: GitHubRestOptions;
 };
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
-type BatchRequest = AgentRequest & BatchAttempt;
+type BatchRequest = AgentRequest & BatchAttempt & { lookupPullRequests?: boolean };
 type AnnouncementGeneration = BatchAttempt & { kind: "announce" };
 type DigestGeneration = BatchAttempt & { kind: "digest"; channelId: string };
 export type SummaryGeneration = AnnouncementGeneration | DigestGeneration;
@@ -84,13 +86,83 @@ type FetchOptions = {
   signal?: AbortSignal;
   token?: string;
   limit?: number;
+  includePullRequestBody?: boolean;
   fetcher?: typeof fetch;
 };
 
+const pullRequestLookupLimit = 4;
+const pullRequestLookupMs = 2_000;
 const discordMessageLimit = 1900;
 const digestDetailLimit = 50;
 const digestFooterRepoLimit = 10;
 const digestFooterLimit = 1000;
+
+type PullRequestDetails = Pick<ProjectEvent, "title" | "pullRequestBody">;
+
+function pullRequestText(value: unknown, limit: number, token?: string) {
+  const text = githubText(readString(value)?.trim(), limit, token);
+  if (text?.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim()) return text;
+}
+
+function pullRequestBody(value: unknown, token?: string) {
+  return pullRequestText(readString(value)?.replace(/<!--[\s\S]*?(?:-->|$)/g, ""), 1_000, token);
+}
+
+async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, lookup: boolean,
+  { token, fetcher = fetch }: GitHubRestOptions = {}) {
+  signal.throwIfAborted();
+  const pulls = new Map<string, PullRequestDetails & { number: number }>();
+  const projected = events.map(({ repo, event }) => {
+    if (event.type !== "PullRequestEvent") return { repo, event };
+    const title = pullRequestText(event.title, 240, token);
+    const body = pullRequestBody(event.pullRequestBody, token);
+    const number = event.number;
+    let details: PullRequestDetails | undefined;
+    if (typeof number === "number" && Number.isSafeInteger(number) && number > 0
+      && typeof repo === "string" && repo === repo.trim() && /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repo) && !/\/\.{1,2}$/.test(repo)) {
+      const path = `${repo.toLowerCase()}/pulls/${number}`;
+      let pull = pulls.get(path);
+      if (!pull) {
+        pull = { number };
+        pulls.set(path, pull);
+      }
+      pull.title ??= title;
+      pull.pullRequestBody ??= body;
+      details = pull;
+    }
+    return { repo, event: { ...event, title, pullRequestBody: body }, details };
+  });
+
+  const missing = lookup ? [...pulls].filter(([, { title, pullRequestBody }]) => !title || !pullRequestBody) : [];
+  if (missing.length) {
+    const deadline = performance.now() + pullRequestLookupMs;
+    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(pullRequestLookupMs)]);
+    const context = withAbortSignal(lookupSignal, BACKGROUND_CONTEXT);
+    const headers = githubHeaders(token);
+    for (const [path, details] of missing.slice(0, pullRequestLookupLimit)) {
+      if (lookupSignal.aborted || performance.now() >= deadline) break;
+      try {
+        const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${path}`, headers, context);
+        if (!response.ok || response.redirected || !response.body || lookupSignal.aborted) {
+          cancelGitHubBody(response);
+          if (response.status === 429 || (response.status === 403
+            && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))) break;
+          continue;
+        }
+        const item = record(await readGitHubJson(response.body, context, deadline));
+        if (lookupSignal.aborted || performance.now() >= deadline || item?.number !== details.number) continue;
+        details.title ??= pullRequestText(item.title, 240, token);
+        details.pullRequestBody ??= pullRequestBody(item.body, token);
+      } catch {
+        // Unavailable details leave the event usable as-is.
+      }
+    }
+  }
+  signal.throwIfAborted();
+  return projected.map(({ repo, event, details }) => details ? {
+    repo, event: { ...event, title: event.title ?? details.title, pullRequestBody: event.pullRequestBody ?? details.pullRequestBody },
+  } : { repo, event });
+}
 
 export function discordText(content: string, limit = discordMessageLimit) {
   return content.length > limit ? `${content.slice(0, limit - 1).toWellFormed()}…` : content;
@@ -184,7 +256,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
 
   async function run({ sessionKey, requestId, input, signal, purpose, ask }: AgentRequest & {
     sessionKey: string;
-    input: AskInput | AnnouncementInput | DigestInput;
+    input: AskInput | (() => Promise<AnnouncementInput | DigestInput>);
     purpose: ProjectPurpose;
     ask?: Pick<AskRequest, "onCancellation"> & { repos?: readonly string[] };
   }) {
@@ -212,18 +284,20 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     }, context);
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("找不到对应的 Pi Durable 会话");
-    const draft: SubmissionDraft = { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(input) };
+    const draft = (value: AskInput | AnnouncementInput | DigestInput): SubmissionDraft => ({
+      type: "input", requestId, whenBusy: "reject", content: JSON.stringify(value),
+    });
     const lifetime = new AbortController();
     let scope: GitHubAskScope | undefined;
     let admittedSubmissionId: SubmissionId | undefined;
     try {
       let submission;
-      if (ask) {
-        const repos = ask.repos && new Set(ask.repos.map((repo) => repo.toLowerCase()));
+      if (typeof input !== "function") {
+        const repos = ask?.repos && new Set(ask.repos.map((repo) => repo.toLowerCase()));
         const submissionId = await conversation.commit(async (tx) => {
           const existing = await tx.submissionByRequest(id, requestId);
           if (existing) return existing.id;
-          const submissionId = await conversation.admit(tx, draft);
+          const submissionId = await conversation.admit(tx, draft(input));
           await configure(tx, id, configuration);
           signal.throwIfAborted();
           admittedSubmissionId = submissionId;
@@ -237,7 +311,9 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         submission = await harness.submission(submissionId, context);
         if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
       } else {
-        submission = await conversation.submit(draft, context);
+        const existingId = await conversation.commit(async (tx) => (await tx.submissionByRequest(id, requestId))?.id, context);
+        submission = existingId === undefined ? await conversation.submit(draft(await input()), context) : await harness.submission(existingId, context);
+        if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
       }
       const result = await submission.wait(context);
       signal.throwIfAborted();
@@ -275,18 +351,25 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         ask: { repos: repository ? request.repos : undefined, onCancellation },
       });
     },
-    summarize: ({ repo, events, batchId, attempt, ...request }: SummarizeRequest) => run({
+    summarize: ({ repo, events, batchId, attempt, lookupPullRequests = false, ...request }: SummarizeRequest) => run({
       ...request,
       sessionKey: generationSessionKey({ kind: "announce", batchId, attempt }),
-      input: { repository: repo, newEvents: events },
+      input: async () => {
+        const signal = AbortSignal.any([request.signal, host.signal]);
+        const entries = await preparePullRequests(events.map((event) => ({ repo, event })), signal, lookupPullRequests, github);
+        return { repository: repo, newEvents: entries.map(({ event }) => event) };
+      },
       purpose: "announce",
     }),
-    summarizeDigest: async ({ channelId, batchId, attempt, eventType, events, ...request }: SummarizeDigestRequest) => {
+    summarizeDigest: async ({ channelId, batchId, attempt, eventType, events, lookupPullRequests = false, ...request }: SummarizeDigestRequest) => {
       const input = digestInput(eventType, events);
       const content = await run({
         ...request,
         sessionKey: generationSessionKey({ kind: "digest", channelId, batchId, attempt }),
-        input,
+        input: async () => {
+          const signal = AbortSignal.any([request.signal, host.signal]);
+          return { ...input, newEvents: await preparePullRequests(input.newEvents, signal, lookupPullRequests, github) };
+        },
         purpose: "digest",
       });
       return content ? digestMessage(content, input.omitted) : null;
@@ -336,7 +419,7 @@ function commitSha(value: unknown): string | undefined {
   return sha && /^[0-9a-f]{40}$/i.test(sha) && !/^0+$/.test(sha) ? sha : undefined;
 }
 
-function summarizeEvent(repo: string, value: unknown): ProjectEvent | undefined {
+function summarizeEvent(repo: string, value: unknown, includePullRequestBody: boolean, token?: string): ProjectEvent | undefined {
   const event = record(value);
   const id = readString(event?.id);
   const data = record(event?.payload);
@@ -366,6 +449,7 @@ function summarizeEvent(repo: string, value: unknown): ProjectEvent | undefined 
         type,
         number,
         title: readString(pr?.title),
+        ...(includePullRequestBody && { pullRequestBody: pullRequestBody(pr?.body, token) }),
         merged: typeof pr?.merged === "boolean" ? pr.merged : undefined,
         url: number === undefined ? base : `${base}/pull/${number}`,
       };
@@ -411,10 +495,9 @@ function summarizeEvent(repo: string, value: unknown): ProjectEvent | undefined 
 
 export async function fetchProjectActivity(
   repos: readonly string[],
-  { signal, token, limit = 30, fetcher = fetch }: FetchOptions = {},
+  { signal, token, limit = 30, includePullRequestBody = false, fetcher = fetch }: FetchOptions = {},
 ): Promise<ProjectSnapshot> {
-  const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const headers = githubHeaders(token);
   const repositories = await Promise.all(repos.map(async (repo) => {
     try {
       const response = await fetcher(`https://api.github.com/repos/${repo}/events?per_page=${limit}`, {
@@ -425,7 +508,7 @@ export async function fetchProjectActivity(
       if (!response.ok) return { repo, unavailable: `HTTP ${response.status}` };
       const payload: unknown = await response.json();
       if (!Array.isArray(payload)) return { repo, unavailable: "Unexpected GitHub response" };
-      const events = payload.map((event: unknown) => summarizeEvent(repo, event)).filter((event) => event !== undefined);
+      const events = payload.map((event: unknown) => summarizeEvent(repo, event, includePullRequestBody, token)).filter((event) => event !== undefined);
       return { repo, events };
     } catch {
       return { repo, unavailable: "GitHub request failed" };

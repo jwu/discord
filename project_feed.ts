@@ -385,13 +385,14 @@ function createProjectFeed(db: DatabaseSync, {
     return queued.map(({ repo, event }) => ({ repo, event: JSON.parse(event) as ProjectEvent }));
   }
 
-  function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal) {
+  // A recovered attempt may contain events from a subscription that has since changed.
+  function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupPullRequests = false) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
-    return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal });
+    return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupPullRequests });
   }
 
-  function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal) {
-    return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal });
+  function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupPullRequests = false) {
+    return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupPullRequests });
   }
 
   function currentAnnouncementEvents(row: PendingAnnouncement, events: ProjectEvent[], oldestEventAt: number, recovered = false) {
@@ -514,7 +515,7 @@ function createProjectFeed(db: DatabaseSync, {
 
   async function generateAnnouncement(id: string, repo: string, events: ProjectEvent[], attempt: number, signal: AbortSignal) {
     startPendingGeneration.run(now(), id);
-    const content = await summarizeBatch(repo, events, id, attempt, signal);
+    const content = await summarizeBatch(repo, events, id, attempt, signal, true);
     if (!content) {
       incrementAttempt.run(id);
       throw new Error("Agent 未返回摘要");
@@ -526,7 +527,7 @@ function createProjectFeed(db: DatabaseSync, {
   async function generateDigest(window: number, eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
     startDigestGeneration.run(now(), window);
-    const content = await summarizeWindow(eventType, events, batchId, attempt, signal);
+    const content = await summarizeWindow(eventType, events, batchId, attempt, signal, true);
     if (!content) {
       retryDigest.run(window);
       throw new Error("Agent 未返回摘要");
