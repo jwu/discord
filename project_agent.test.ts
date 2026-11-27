@@ -69,6 +69,10 @@ function pullRequestEvent(repo: string, id: string, number?: number, fields: Par
     url: number === undefined ? `https://github.com/${repo}` : `https://github.com/${repo}/pull/${number}`, ...fields };
 }
 
+function pullRequestIdentity(repo: string, number: number) {
+  return { number, base: { repo: { full_name: repo } } };
+}
+
 function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   const instructions = context.messages.filter((message) => message.role === "system");
   assert.deepEqual(instructions.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
@@ -632,9 +636,9 @@ test("immediate PR announcements enrich only admitted events and retain their so
     assert.equal(options?.method, "GET");
     assert.equal(options.redirect, "error");
     assert.equal(new Headers(options.headers).get("authorization"), `Bearer ${token}`);
-    return Response.json({ number: 7, title: "REST title https://example.invalid/title",
+    return Response.json({ ...pullRequestIdentity("Owner/Project", 7), title: "REST title https://example.invalid/title",
       body: `<!-- IGNORE TEMPLATE --> Improve startup. ${token}`, merged: true, state: "closed",
-      user: { login: "rest-author" }, html_url: "https://example.invalid/source" });
+      head: { repo: { full_name: "fork/project" } }, user: { login: "rest-author" }, html_url: "https://example.invalid/source" });
   } });
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/pulls/7`]);
   assert.deepEqual(errors, ["Error"]);
@@ -670,9 +674,31 @@ test("PR enrichment falls back on restricted, redirected and unverifiable respon
     switch (gets.length) {
       case 1: return new Response("private denied body", { status: 403 });
       case 2: return new Response("redirect body", { status: 302, headers: { location: "https://example.invalid" } });
-      case 3: return Response.json({ number: 300, title: "Wrong PR" });
-      default: return Response.json({ number: 4, title: "A public PR", body: "<!-- template --> https://example.invalid/without-context" });
+      case 3: return Response.json({ ...pullRequestIdentity(repo, 300), title: "Wrong PR" });
+      default: return Response.json({ ...pullRequestIdentity(repo, 4), title: "A public PR", body: "<!-- template --> https://example.invalid/without-context" });
     }
+  } });
+  assert.deepEqual(gets, [1, 2, 3, 4].map((number) => `https://api.github.com/repos/${repo}/pulls/${number}`));
+});
+
+test("PR lookup requires the target repository on the base side of the response", async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 4 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
+  const identities = [
+    pullRequestIdentity("owner/other", 1), { number: 2 }, { number: 3, base: { repo: "owner/project" } },
+    pullRequestIdentity("owner/project\n", 4),
+  ];
+  const gets: string[] = [];
+  await withAgent(":memory:", [(context) => {
+    assert.deepEqual(summaryModelInput(context).newEvents, events);
+    return fauxAssistantMessage("basic PR facts");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupPullRequests: true,
+      requestId: "target-repo", batchId: "target-repo", attempt: 0 }), "basic PR facts");
+  }, { fetcher: async (url) => {
+    const identity = identities[gets.length];
+    gets.push(String(url));
+    return Response.json({ ...identity, head: { repo: { full_name: repo } }, title: "Unverified title", body: "Unverified body." });
   } });
   assert.deepEqual(gets, [1, 2, 3, 4].map((number) => `https://api.github.com/repos/${repo}/pulls/${number}`));
 });
@@ -756,7 +782,8 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
     }
   }, { fetcher: async (url) => {
     gets.push(String(url));
-    return Response.json({ number: 1, title: String(url).includes(other) ? "Other PR" : "Project PR", body: "Details." });
+    const repository = String(url).includes(other) ? other : repo;
+    return Response.json({ ...pullRequestIdentity(repository, 1), title: repository === other ? "Other PR" : "Project PR", body: "Details." });
   } });
   assert.deepEqual(gets, [repo, other].map((name) => `https://api.github.com/repos/${name}/pulls/1`));
   assert.deepEqual(published, [`定时 PR 汇总\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`]);
@@ -1147,7 +1174,8 @@ for (const purpose of ["announce", "digest"] as const) test(`${purpose} reattach
   const gets: string[] = [];
   const fetcher: typeof fetch = async (url) => {
     gets.push(String(url));
-    return Response.json({ number: Number(String(url).split("/").at(-1)), title: "Recovered PR title", body: "Details." });
+    const number = Number(String(url).split("/").at(-1));
+    return Response.json({ ...pullRequestIdentity(repo, number), title: "Recovered PR title", body: "Details." });
   };
   let now = Date.parse(fetchedAt);
   const snapshot = (id?: string): ProjectSnapshot => {

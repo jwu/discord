@@ -108,22 +108,27 @@ function pullRequestBody(value: unknown, token?: string) {
   return pullRequestText(readString(value)?.replace(/<!--[\s\S]*?(?:-->|$)/g, ""), 1_000, token);
 }
 
+function pullRequestRepository(value: unknown) {
+  const repo = readString(value);
+  if (repo && repo === repo.trim() && /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repo) && !/\/\.{1,2}$/.test(repo)) return repo.toLowerCase();
+}
+
 async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, lookup: boolean,
   { token, fetcher = fetch }: GitHubRestOptions = {}) {
   signal.throwIfAborted();
-  const pulls = new Map<string, PullRequestDetails & { number: number }>();
+  const pulls = new Map<string, PullRequestDetails & { repository: string; number: number }>();
   const projected = events.map(({ repo, event }) => {
     if (event.type !== "PullRequestEvent") return { repo, event };
     const title = pullRequestText(event.title, 240, token);
     const body = pullRequestBody(event.pullRequestBody, token);
+    const repository = pullRequestRepository(repo);
     const number = event.number;
     let details: PullRequestDetails | undefined;
-    if (typeof number === "number" && Number.isSafeInteger(number) && number > 0
-      && typeof repo === "string" && repo === repo.trim() && /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repo) && !/\/\.{1,2}$/.test(repo)) {
-      const path = `${repo.toLowerCase()}/pulls/${number}`;
+    if (repository && typeof number === "number" && Number.isSafeInteger(number) && number > 0) {
+      const path = `${repository}/pulls/${number}`;
       let pull = pulls.get(path);
       if (!pull) {
-        pull = { number };
+        pull = { repository, number };
         pulls.set(path, pull);
       }
       pull.title ??= title;
@@ -150,7 +155,9 @@ async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, l
           continue;
         }
         const item = record(await readGitHubJson(response.body, context, deadline));
-        if (lookupSignal.aborted || performance.now() >= deadline || item?.number !== details.number) continue;
+        const baseRepo = record(record(item?.base)?.repo);
+        if (lookupSignal.aborted || performance.now() >= deadline || item?.number !== details.number
+          || pullRequestRepository(baseRepo?.full_name) !== details.repository) continue;
         details.title ??= pullRequestText(item.title, 240, token);
         details.pullRequestBody ??= pullRequestBody(item.body, token);
       } catch {
