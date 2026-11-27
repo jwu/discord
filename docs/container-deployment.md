@@ -118,7 +118,9 @@ Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，�
 )
 ```
 
-需要回滚时，先停掉新版本，备份并删除迁移副本及其 SQLite 伴随文件，再用停机时的备份替换整个状态目录。恢复旧镜像、配置、单元和转发脚本，重新加载用户级 systemd 单元，然后启动旧版本并确认就绪。还原备份会丢弃新版本后来写入的状态，已发送的播报可能再次入队或重试。Discord 仅在有限的时间内按相同 nonce 去重，超出该窗口或重发使用不同 nonce 时，用户可能收到重复播报。
+需要回滚时，先停掉新版本，备份并删除迁移副本及其 SQLite 伴随文件，再用停机时的备份替换整个状态目录。恢复旧镜像、配置、单元和转发脚本后，执行 `systemctl --user daemon-reload`。如果候选版本改动过出口单元或转发脚本，先执行 `systemctl --user restart discord-bot-egress.service`，并用 `systemctl --user is-active discord-bot-egress.service` 确认它处于 `active` 状态。随后启动旧 Bot 并确认就绪。
+
+还原备份会丢弃新版本后来写入的状态，已发送的播报可能再次入队或重试。Discord 仅在有限的时间内按相同 nonce 去重，超出该窗口或重发使用不同 nonce 时，用户可能收到重复播报。
 
 ### 启动正式服务
 
