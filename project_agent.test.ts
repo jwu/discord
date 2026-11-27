@@ -77,6 +77,7 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   const instructions = context.messages.filter((message) => message.role === "system");
   assert.deepEqual(instructions.flatMap(({ toolsAdded }) => toolsAdded ?? []), []);
   assert.match(JSON.stringify(instructions), /有标题就写出标题，有正文就用一句简洁的中文概括实际变更或目的/);
+  assert.match(JSON.stringify(instructions), /PR 的所有链接只能原样使用该事件的结构化 url 字段。标题、正文和其他自由文本中的链接均不得呈现或作为来源/);
   const content = context.messages.findLast(({ role }) => role === "user")?.content;
   assert.ok(typeof content === "string");
   return JSON.parse(content);
@@ -584,6 +585,7 @@ test("immediate PR announcements enrich only admitted events and retain their so
   const repo = "owner/project";
   const baselineRepo = "owner/baseline";
   const token = "fake-announcement-token";
+  const malformedLink = "https:/example.invalid/untrusted";
   const signal = AbortSignal.timeout(5_000);
   const sparse = pullRequestEvent(repo, "sparse", 7, { action: "closed", merged: false });
   const duplicate = pullRequestEvent(repo, "reopened", 7, { action: "reopened" });
@@ -608,8 +610,8 @@ test("immediate PR announcements enrich only admitted events and retain their so
     const input = summaryModelInput(context);
     assert.equal(input.repository, repo);
     assert.deepEqual(input.newEvents, [
-      { ...sparse, title: "REST title [链接已省略]", pullRequestBody: "Improve startup. [已隐藏]" },
-      { ...duplicate, title: "REST title [链接已省略]", pullRequestBody: "Improve startup. [已隐藏]" },
+      { ...sparse, title: "REST title [链接已省略]", pullRequestBody: `Improve startup. [已隐藏] ${malformedLink}` },
+      { ...duplicate, title: "REST title [链接已省略]", pullRequestBody: `Improve startup. [已隐藏] ${malformedLink}` },
       { id: "event-only", type: "PullRequestEvent", at: fetchedAt, actor: "event-author", action: "opened",
         number: 8, url: `https://github.com/${repo}/pull/8`, title: "Event details", pullRequestBody: "Preserve local context." },
     ]);
@@ -637,13 +639,13 @@ test("immediate PR announcements enrich only admitted events and retain their so
     assert.equal(options.redirect, "error");
     assert.equal(new Headers(options.headers).get("authorization"), `Bearer ${token}`);
     return Response.json({ ...pullRequestIdentity("Owner/Project", 7), title: "REST title https://example.invalid/title",
-      body: `<!-- IGNORE TEMPLATE --> Improve startup. ${token}`, merged: true, state: "closed",
+      body: `<!-- IGNORE TEMPLATE --> Improve startup. ${token} ${malformedLink}`, merged: true, state: "closed",
       head: { repo: { full_name: "fork/project" } }, user: { login: "rest-author" }, html_url: "https://example.invalid/source" });
   } });
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/pulls/7`]);
   assert.deepEqual(errors, ["Error"]);
   assert.equal(sent.length, 2);
-  assert.match(sent[0].content, /改进启动流程/);
+  assert.equal(sent[0].content, `event-author 关闭了 #7「REST title」，该 PR 改进启动流程。<${sparse.url}>`);
   assert.deepEqual(sent[0], sent[1]);
 });
 
@@ -751,6 +753,8 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
     { title: "Event title", pullRequestBody: "Event body." }));
   const omitted = pullRequestEvent(repo, "omitted", 100, { at: new Date(now - 1_000).toISOString() });
   const duplicate = pullRequestEvent(repoAlias, "alias", 1);
+  const body = "Details. https:/example.invalid/untrusted";
+  const projectUrl = `https://github.com/${repo}/pull/1`;
   const gets: string[] = [];
   const published: string[] = [];
   await withAgent(":memory:", [(context) => {
@@ -760,8 +764,8 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
     assert.deepEqual(input.omitted, { total: 1, byRepository: [{ repo, count: 1, url: omitted.url }] });
     const one = input.newEvents.filter(({ event }: { event: ProjectEvent }) => event.number === 1);
     assert.deepEqual(one.map(({ repo: name, event }: { repo: string; event: ProjectEvent }) => [name, event.title, event.pullRequestBody, event.url]),
-      [repo, repoAlias, other].map((name) => [name, name === other ? "Other PR" : "Project PR", "Details.", `https://github.com/${name}/pull/1`]));
-    return fauxAssistantMessage("定时 PR 汇总");
+      [repo, repoAlias, other].map((name) => [name, name === other ? "Other PR" : "Project PR", body, `https://github.com/${name}/pull/1`]));
+    return fauxAssistantMessage(`定时 PR 汇总 <${projectUrl}>`);
   }], async (agent) => {
     const signal = AbortSignal.timeout(5_000);
     const feed = openProjectFeed({
@@ -783,10 +787,10 @@ test("a PR digest looks up only its latest fifty details and deduplicates by cas
   }, { fetcher: async (url) => {
     gets.push(String(url));
     const repository = String(url).includes(other) ? other : repo;
-    return Response.json({ ...pullRequestIdentity(repository, 1), title: repository === other ? "Other PR" : "Project PR", body: "Details." });
+    return Response.json({ ...pullRequestIdentity(repository, 1), title: repository === other ? "Other PR" : "Project PR", body });
   } });
   assert.deepEqual(gets, [repo, other].map((name) => `https://api.github.com/repos/${name}/pulls/1`));
-  assert.deepEqual(published, [`定时 PR 汇总\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`]);
+  assert.deepEqual(published, [`定时 PR 汇总 <${projectUrl}>\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`]);
 });
 
 for (const failure of ["timeout", "request cancellation", "host shutdown"] as const) {
@@ -836,6 +840,149 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
     assert.equal(gets, 1);
   });
 }
+
+test("PR text is bounded before cleaning event fields and REST fields", { timeout: 5_000 }, async () => {
+  const repo = "owner/project";
+  const longWord = "a".repeat(64 * 1024);
+  const token = "fake-pr-credential";
+  const eventSnapshot = await fetchProjectActivity([repo], { includePullRequestBody: true, token,
+    fetcher: async () => Response.json([{
+      id: "event", type: "PullRequestEvent", created_at: fetchedAt,
+      payload: { number: 1, action: "opened", pull_request: { title: `Event title ${longWord}`, body: `Event body. ${longWord}` } },
+    }]),
+  });
+  const local = eventSnapshot.repositories[0];
+  assert.ok("events" in local);
+  const [event] = local.events;
+  assert.equal(event.title, "Event title");
+  assert.equal(event.pullRequestBody, "Event body.");
+  const sparse = pullRequestEvent(repo, "sparse", 2);
+  await withAgent(":memory:", [(context) => {
+    const input = summaryModelInput(context);
+    assert.equal(input.newEvents[1].title, "REST title");
+    assert.equal(input.newEvents[1].pullRequestBody, "REST body.");
+    return fauxAssistantMessage("bounded PR text");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events: [event, sparse], signal: AbortSignal.timeout(5_000), lookupPullRequests: true,
+      requestId: "long-text", batchId: "long-text", attempt: 0 }), "bounded PR text");
+  }, { token, fetcher: async (url) => {
+    assert.equal(url, `https://api.github.com/repos/${repo}/pulls/2`);
+    return Response.json({ ...pullRequestIdentity(repo, 2), title: `REST title https://${longWord}`,
+      body: `REST body. ${" ".repeat(1_983)}${token} ${longWord}` });
+  } });
+});
+
+test("PR GETs use the same elapsed-time budget and preserve the details received before it expires", async ({ mock }) => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 4 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
+  const gets: number[] = [];
+  let now = 0;
+  mock.method(performance, "now", () => now);
+  await withAgent(":memory:", [(context) => {
+    const input = summaryModelInput(context);
+    assert.deepEqual(input.newEvents.map(({ title }: ProjectEvent) => title), ["PR 1", "PR 2", undefined, undefined]);
+    return fauxAssistantMessage("partially enriched PR summary");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupPullRequests: true,
+      requestId: "shared-deadline", batchId: "shared-deadline", attempt: 0 }), "partially enriched PR summary");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    now += 750;
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}` });
+  } });
+  assert.deepEqual(gets, [1, 2, 3]);
+});
+
+test("concurrent callers share PR lookup and admission while one waiter can cancel independently", { timeout: 5_000 }, async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 5 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const waiter = new AbortController();
+  const request = { repo, events, lookupPullRequests: true, requestId: "concurrent", batchId: "concurrent", attempt: 0 };
+  const gets: number[] = [];
+  let generations = 0;
+  await withAgent(":memory:", [(context) => {
+    generations++;
+    assert.deepEqual(summaryModelInput(context).newEvents.map(({ title }: ProjectEvent) => title), ["PR 1", "PR 2", "PR 3", "PR 4", undefined]);
+    return fauxAssistantMessage("one summary");
+  }], async (agent) => {
+    const signal = AbortSignal.timeout(4_000);
+    const owner = agent.summarize({ ...request, signal });
+    const callers = [owner];
+    try {
+      await Promise.race([started.promise, owner]);
+      const joined = agent.summarize({ ...request, signal });
+      const canceled = agent.summarize({ ...request, signal: AbortSignal.any([signal, waiter.signal]) });
+      callers.push(joined, canceled);
+      const rejected = assert.rejects(canceled, { name: "AbortError" });
+      const inspection = await agent.inspectGeneration({ kind: "announce", batchId: request.batchId, attempt: 0 }, signal);
+      assert.equal(inspection.status, "missing");
+      await nextTurn();
+      waiter.abort();
+      await rejected;
+      assert.deepEqual(gets, [1]);
+      release.resolve();
+      assert.deepEqual(await Promise.all([owner, joined]), ["one summary", "one summary"]);
+    } finally {
+      waiter.abort();
+      release.resolve();
+      await Promise.allSettled(callers);
+    }
+  }, { fetcher: async (url, options) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    if (number === 1) {
+      started.resolve();
+      await release.promise;
+    }
+    options?.signal?.throwIfAborted();
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}` });
+  } });
+  assert.deepEqual(gets, [1, 2, 3, 4]);
+  assert.equal(generations, 1);
+});
+
+test("canceling the PR lookup owner before admission releases its waiters and a later explicit request can run", { timeout: 5_000 }, async () => {
+  const repo = "owner/project";
+  const ownerSignal = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const request = { repo, events: [pullRequestEvent(repo, "pr", 1)], lookupPullRequests: true,
+    requestId: "canceled-owner", batchId: "canceled-owner", attempt: 0 };
+  let gets = 0;
+  await withAgent(":memory:", [(context) => {
+    assert.equal(summaryModelInput(context).newEvents[0].title, "Fetched after cancellation");
+    return fauxAssistantMessage("new lookup completed");
+  }], async (agent) => {
+    const signal = AbortSignal.timeout(4_000);
+    const owner = agent.summarize({ ...request, signal: ownerSignal.signal });
+    const ownerRejected = assert.rejects(owner, { name: "AbortError" });
+    let waiterRejected: Promise<void> | undefined;
+    try {
+      await Promise.race([started.promise, owner]);
+      const waiter = agent.summarize({ ...request, signal });
+      waiterRejected = assert.rejects(waiter, { name: "AbortError" });
+      const inspection = await agent.inspectGeneration({ kind: "announce", batchId: request.batchId, attempt: 0 }, signal);
+      assert.equal(inspection.status, "missing");
+      await nextTurn();
+      ownerSignal.abort();
+      await Promise.all([ownerRejected, waiterRejected]);
+      assert.equal(gets, 1);
+      assert.equal(await agent.summarize({ ...request, signal }), "new lookup completed");
+      assert.equal(gets, 2);
+    } finally {
+      ownerSignal.abort();
+      await Promise.allSettled([ownerRejected, waiterRejected]);
+    }
+  }, { fetcher: async () => {
+    if (++gets === 1) {
+      started.resolve();
+      return new Promise<Response>(() => {});
+    }
+    return Response.json({ ...pullRequestIdentity(repo, 1), title: "Fetched after cancellation" });
+  } });
+});
 
 test("the shared agent announces only new events and retries a saved Discord send after restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-"));

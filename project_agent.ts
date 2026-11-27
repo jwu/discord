@@ -1,4 +1,4 @@
-import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
+import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
@@ -99,13 +99,18 @@ const digestFooterLimit = 1000;
 
 type PullRequestDetails = Pick<ProjectEvent, "title" | "pullRequestBody">;
 
-function pullRequestText(value: unknown, limit: number, token?: string) {
-  const text = githubText(readString(value)?.trim(), limit, token);
+function pullRequestText(value: unknown, field: "title" | "body", token?: string) {
+  if (typeof value !== "string") return;
+  const limit = field === "title" ? 240 : 1_000;
+  const inputLimit = limit * 2;
+  let input = value.slice(0, inputLimit + 1);
+  if (value.length > inputLimit) {
+    // Discard the unfinished word at the boundary before redacting credentials and URLs.
+    input = input.slice(0, Math.max(0, input.search(/\s\S*$/)));
+  }
+  if (field === "body") input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+  const text = githubText(input.trim(), limit, token);
   if (text?.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim()) return text;
-}
-
-function pullRequestBody(value: unknown, token?: string) {
-  return pullRequestText(readString(value)?.replace(/<!--[\s\S]*?(?:-->|$)/g, ""), 1_000, token);
 }
 
 function pullRequestRepository(value: unknown) {
@@ -119,8 +124,8 @@ async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, l
   const pulls = new Map<string, PullRequestDetails & { repository: string; number: number }>();
   const projected = events.map(({ repo, event }) => {
     if (event.type !== "PullRequestEvent") return { repo, event };
-    const title = pullRequestText(event.title, 240, token);
-    const body = pullRequestBody(event.pullRequestBody, token);
+    const title = pullRequestText(event.title, "title", token);
+    const body = pullRequestText(event.pullRequestBody, "body", token);
     const repository = pullRequestRepository(repo);
     const number = event.number;
     let details: PullRequestDetails | undefined;
@@ -158,8 +163,11 @@ async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, l
         const baseRepo = record(record(item?.base)?.repo);
         if (lookupSignal.aborted || performance.now() >= deadline || item?.number !== details.number
           || pullRequestRepository(baseRepo?.full_name) !== details.repository) continue;
-        details.title ??= pullRequestText(item.title, 240, token);
-        details.pullRequestBody ??= pullRequestBody(item.body, token);
+        const title = details.title ?? pullRequestText(item.title, "title", token);
+        const body = details.pullRequestBody ?? pullRequestText(item.body, "body", token);
+        if (lookupSignal.aborted || performance.now() >= deadline) break;
+        details.title = title;
+        details.pullRequestBody = body;
       } catch {
         // Unavailable details leave the event usable as-is.
       }
@@ -238,6 +246,7 @@ const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>
 export async function openProjectAgent({ statePath, models, modelRefs, prompts, github }: AgentOptions) {
   const host = new AbortController();
   const scopes = new Map<ConversationId, GitHubAskScope>();
+  const summaryAdmissions = new Map<string, Promise<SubmissionId>>();
   const { extension, tools } = githubAskTools(scopes, host.signal, github);
   const registry = createRegistry();
   registry.install(extension);
@@ -318,8 +327,29 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         submission = await harness.submission(submissionId, context);
         if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
       } else {
-        const existingId = await conversation.commit(async (tx) => (await tx.submissionByRequest(id, requestId))?.id, context);
-        submission = existingId === undefined ? await conversation.submit(draft(await input()), context) : await harness.submission(existingId, context);
+        signal.throwIfAborted();
+        const key = `${id}:${requestId}`;
+        const pending = summaryAdmissions.get(key);
+        let submissionId: SubmissionId;
+        if (pending) {
+          submissionId = await awaitWithContext(pending, context);
+        } else {
+          // The first caller owns preparation. Other callers can stop waiting independently.
+          const admission = Promise.resolve().then(async () => {
+            const existingId = await conversation.commit(async (tx) => (await tx.submissionByRequest(id, requestId))?.id, context);
+            if (existingId !== undefined) return existingId;
+            const value = await input();
+            signal.throwIfAborted();
+            return (await conversation.submit(draft(value), context)).id;
+          });
+          summaryAdmissions.set(key, admission);
+          try {
+            submissionId = await admission;
+          } finally {
+            if (summaryAdmissions.get(key) === admission) summaryAdmissions.delete(key);
+          }
+        }
+        submission = await harness.submission(submissionId, context);
         if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
       }
       const result = await submission.wait(context);
@@ -455,8 +485,8 @@ function summarizeEvent(repo: string, value: unknown, includePullRequestBody: bo
         ...info,
         type,
         number,
-        title: readString(pr?.title),
-        ...(includePullRequestBody && { pullRequestBody: pullRequestBody(pr?.body, token) }),
+        title: includePullRequestBody ? pullRequestText(pr?.title, "title", token) : readString(pr?.title),
+        ...(includePullRequestBody && { pullRequestBody: pullRequestText(pr?.body, "body", token) }),
         merged: typeof pr?.merged === "boolean" ? pr.merged : undefined,
         url: number === undefined ? base : `${base}/pull/${number}`,
       };
