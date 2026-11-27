@@ -1,0 +1,219 @@
+import { addAbortListener } from "node:events";
+import { ConversationBusy } from "@earendil-works/pi-durable";
+import { ApplicationCommandType, Constants, Events, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
+import { fetchReply, isBotReplyTarget, readReplyHistory, replyTargetId, sendDiscordReply, stripBotMention, untilAborted, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
+import type { openProjectAgent, ProjectSnapshot } from "./project_agent.ts";
+import type { ProjectChannel } from "./project_channels.ts";
+
+type QuestionMessage = ReplyMessage & { guildId: string | null };
+type QuestionChannel = { threadParentId?: string | null; sendTyping(): Promise<unknown>; sendPart: SendReplyPart };
+type MentionOptions = {
+  guildId: string;
+  subscriptions: ReadonlyMap<string, Pick<ProjectChannel, "repos" | "askScope">>;
+  shutdown: AbortSignal;
+  fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number): Promise<ProjectSnapshot>;
+  ask: Awaited<ReturnType<typeof openProjectAgent>>["ask"];
+  onError(error: unknown): void;
+};
+
+async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSignal, onError: MentionOptions["onError"]) {
+  const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(300_000)]);
+  for (let backoff = 1_000; ; backoff = Math.min(backoff * 2, 30_000)) {
+    // Request cancellation once even on shutdown, while the storage may still be open.
+    const attempt = Promise.resolve().then(stop).then(() => true, () => false);
+    if (await untilAborted(deadline, () => attempt)) return;
+    if (deadline.aborted) break;
+    const retry = AbortSignal.any([deadline, AbortSignal.timeout(backoff)]);
+    await new Promise<void>((resolve) => { addAbortListener(retry, () => resolve()); });
+    if (deadline.aborted) break;
+  }
+  if (!shutdown.aborted) {
+    onError(new DOMException("Pi Durable 会话在 5 分钟内未确认空闲", "QuestionCancellationTimeout"));
+  }
+}
+
+type PendingQuestion = { verification?: Promise<boolean> };
+
+export function createMentionHandler(
+  { guildId, subscriptions, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError }:
+    MentionOptions & { fetchMessage: FetchMessage; findCachedMessage?: (channelId: string, messageId: string) => ReplyMessage | undefined },
+) {
+  const pending = new Map<string, PendingQuestion>();
+  return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
+    if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
+    const subscriptionId = channel.threadParentId === undefined ? message.channelId : channel.threadParentId;
+    const subscription = subscriptionId && subscriptions.get(subscriptionId);
+    if (!subscription) return;
+
+    const text = stripBotMention(message.content, botId);
+    const mentioned = text !== message.content;
+    const referenceId = mentioned ? undefined : replyTargetId(message);
+    if (!mentioned && (!referenceId || referenceId === message.id)) return;
+    let firstReply = referenceId ? findCachedMessage?.(message.channelId, referenceId) : undefined;
+    if (firstReply && !isBotReplyTarget(firstReply, botId)) return;
+
+    const question = text.trim();
+    const pendingKey = `${message.channelId}:${message.author.id}`;
+    const previous = pending.get(pendingKey);
+    const needsVerification = !mentioned && !firstReply;
+    const checking = needsVerification && !previous && question ? Promise.withResolvers<boolean>() : undefined;
+    const slot: PendingQuestion = { verification: checking?.promise };
+    if (checking) pending.set(pendingKey, slot);
+    const release = () => {
+      if (pending.get(pendingKey) === slot) pending.delete(pendingKey);
+    };
+    let cancellation: Promise<void> | undefined;
+    try {
+      const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
+      const historyDeadline = AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
+      if (needsVerification) {
+        firstReply = await fetchReply(message, fetchMessage, historyDeadline, new Set([message.id]));
+        if (!firstReply || !isBotReplyTarget(firstReply, botId) || historyDeadline.aborted) return;
+      }
+
+      if (!question) {
+        await sendDiscordReply(channel.sendPart, "请 @ Bot 或回复 Bot 的消息，并写上你的问题。", shutdown);
+        return;
+      }
+      let blocker = previous ?? pending.get(pendingKey);
+      while (blocker && blocker !== slot && blocker.verification) {
+        const verification = blocker.verification;
+        if (await untilAborted(historyDeadline, () => verification)) break;
+        blocker = pending.get(pendingKey);
+        // A lookup still unverified at the waiter's deadline can no longer reserve the slot.
+        if (historyDeadline.aborted && blocker?.verification) blocker = undefined;
+      }
+      if (shutdown.aborted) return;
+      if (blocker && blocker !== slot) {
+        await sendDiscordReply(channel.sendPart, "上一条问题还在处理中，请稍后再问。", shutdown);
+        return;
+      }
+      pending.set(pendingKey, slot);
+      slot.verification = undefined;
+      checking?.resolve(true);
+
+      const sendTyping = async () => {
+        try {
+          await channel.sendTyping();
+        } catch {
+          // Typing is optional and can fail independently of the answer.
+        }
+      };
+      const typing = setInterval(() => void sendTyping(), 8_000);
+      typing.unref();
+      const stopTyping = addAbortListener(deadline, () => clearInterval(typing));
+      void sendTyping();
+      try {
+        let answer: string;
+        try {
+          const [snapshot, replyHistory] = await Promise.all([
+            fetchActivity(subscription.repos, deadline, 30),
+            readReplyHistory(message, botId, fetchMessage, historyDeadline, firstReply),
+          ]);
+          deadline.throwIfAborted();
+          if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
+            answer = "暂时无法获取 GitHub 项目动态，请稍后再试。";
+          } else {
+            const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
+            answer = await ask({
+              sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline,
+              onCancellation: (stop) => {
+                const confirmed = confirmCancellation(stop, shutdown, onError).finally(release);
+                const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);
+                cancellation = untilAborted(waitDeadline, () => confirmed);
+              },
+            }) || "暂时无法生成回答，请稍后再试。";
+          }
+        } catch (error) {
+          if (deadline.aborted || error instanceof ConversationBusy) {
+            answer = "这次未能及时取得回答。如果 Agent 仍在处理，请稍后再试。";
+          } else {
+            onError(error);
+            answer = "暂时无法生成回答，请稍后再试。";
+          }
+        }
+        await sendDiscordReply(channel.sendPart, answer, shutdown);
+      } finally {
+        stopTyping[Symbol.dispose]();
+        clearInterval(typing);
+      }
+    } finally {
+      if (cancellation) await cancellation;
+      if (!cancellation || shutdown.aborted) release();
+      checking?.resolve(false);
+    }
+  };
+}
+
+export function listenForQuestions(client: Client, options: MentionOptions) {
+  function findCachedMessage(channelId: string, messageId: string) {
+    const channel = client.channels.cache.get(channelId);
+    const cached = channel?.isTextBased() ? channel.messages.cache.get(messageId) : undefined;
+    if (cached && !cached.partial) return cached;
+  }
+  const handle = createMentionHandler({
+    ...options,
+    findCachedMessage,
+    fetchMessage: async (channelId, messageId, signal) => {
+      const cached = findCachedMessage(channelId, messageId);
+      if (cached) return cached;
+      const message = await client.rest.get(Routes.channelMessage(channelId, messageId), { signal }) as RESTGetAPIChannelMessageResult;
+      const reference = message.message_reference;
+      return {
+        id: message.id,
+        channelId: message.channel_id,
+        author: message.author,
+        content: message.content,
+        system: !Constants.NonSystemMessageTypes.some((type) => type === message.type),
+        webhookId: message.webhook_id ?? null,
+        type: message.type,
+        reference: reference ? {
+          channelId: reference.channel_id,
+          guildId: reference.guild_id,
+          messageId: reference.message_id,
+          type: reference.type,
+        } : null,
+      };
+    },
+  });
+  const running = new Set<Promise<void>>();
+  client.on(Events.MessageCreate, (message) => {
+    const botId = client.user?.id;
+    const channel = message.channel;
+    if (!botId || options.shutdown.aborted || !message.inGuild() || !channel.isSendable()) return;
+    const task = handle(message, botId, {
+      threadParentId: channel.isThread() ? channel.parentId : undefined,
+      sendTyping: () => channel.sendTyping(),
+      sendPart: ({ failIfNotExists, ...part }, previousId) => previousId
+        ? channel.send({ ...part, reply: { messageReference: previousId, failIfNotExists } })
+        : message.reply({ ...part, failIfNotExists }),
+    }).catch(options.onError);
+    running.add(task);
+    void task.then(() => running.delete(task));
+  });
+  return () => Promise.allSettled(running);
+}
+
+type LegacyCommand = { name: string; type: ApplicationCommandType; delete(): Promise<unknown> };
+
+export async function removeLegacyAskCommand(
+  fetchCommands: () => Promise<ReadonlyMap<string, LegacyCommand>>,
+  onError: (error: unknown) => void,
+) {
+  try {
+    const existing = await fetchCommands();
+    for (const command of existing.values()) {
+      if (command.name === "ask" && command.type === ApplicationCommandType.ChatInput) await command.delete();
+    }
+  } catch (error) {
+    onError(error);
+  }
+}
+
+export function messageStatePath(path: string) {
+  const sqliteSuffix = ".sqlite3";
+  const messagesSuffix = `.messages${sqliteSuffix}`;
+  if (path === ":memory:" || path.endsWith(messagesSuffix)) return path;
+  const base = path.endsWith(sqliteSuffix) ? path.slice(0, -sqliteSuffix.length) : path;
+  return `${base}${messagesSuffix}`;
+}

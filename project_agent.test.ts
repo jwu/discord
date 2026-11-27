@@ -5,8 +5,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
+import { createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectEvent, type ProjectSnapshot } from "./project_agent.ts";
@@ -63,35 +66,98 @@ test("Magpie uses its local chat endpoint and verifies the requested model witho
   assert.equal(hiddenLuna.models.getModel("magpie", "codex/gpt-6-luna")?.api, "openai-completions");
 });
 
-test("conversations survive restart, deduplicate requests, and keep users separate", async () => {
+test("message requests deduplicate across restart and keep messages and users separate", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-ask-"));
   const statePath = join(directory, "agent.sqlite3");
   const request = {
-    sessionKey: "guild:channel:user",
-    requestId: "interaction-1",
+    sessionKey: "guild:channel:user:scope:message-1",
+    requestId: "message-1",
     question: "What's new?",
     snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
+    replyHistory: [],
     signal: AbortSignal.timeout(10_000),
   };
   try {
     await withAgent(statePath, [fauxAssistantMessage([fauxText("first answer")])], async (agent) => {
       assert.equal(await agent.ask(request), "first answer");
     });
-    const followUp: FauxResponseFactory = (context) => {
-      assert.equal(context.messages.filter((message) => message.role === "user").length, 2);
-      assert.match(JSON.stringify(context.messages), /first answer/);
-      return fauxAssistantMessage([fauxText("follow-up answer")]);
-    };
-    const newUser: FauxResponseFactory = (context) => {
+    const isolatedAnswer: FauxResponseFactory = (context) => {
       assert.equal(context.messages.filter((message) => message.role === "user").length, 1);
       assert.doesNotMatch(JSON.stringify(context.messages), /first answer/);
-      return fauxAssistantMessage([fauxText("new user answer")]);
+      return fauxAssistantMessage([fauxText("isolated answer")]);
     };
-    await withAgent(statePath, [followUp, newUser], async (agent) => {
+    await withAgent(statePath, [isolatedAnswer, isolatedAnswer], async (agent) => {
       assert.equal(await agent.ask(request), "first answer");
-      assert.equal(await agent.ask({ ...request, requestId: "interaction-2", question: "Any more details?" }), "follow-up answer");
-      assert.equal(await agent.ask({ ...request, sessionKey: "guild:channel:other-user" }), "new user answer");
+      assert.equal(await agent.ask({
+        ...request, sessionKey: "guild:channel:user:scope:message-2", requestId: "message-2", question: "Any more details?",
+      }), "isolated answer");
+      assert.equal(await agent.ask({ ...request, sessionKey: "guild:channel:other-user:scope:message-1" }), "isolated answer");
     });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("stores independent keyed sessions and replaces a missing legacy conversation without affecting other keys", async ({ mock }) => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-session-index-"));
+  const statePath = join(directory, "agent.sqlite3");
+  const legacySession = "guild:channel:user:scope:legacy";
+  const missingSession = "guild:channel:user:scope:missing";
+  const missingId = 100_000 as ConversationId;
+  const newSession = "guild:channel:user:scope:new";
+  const warn = mock.method(console, "warn", () => {});
+  const legacyIndex = defineDoc<Record<string, ConversationId>>({
+    kind: "discord.ask-conversations", version: 1, scope: "conversation", history: "latest", fork: "initial",
+    initial: () => ({}), checkpointWhen: () => false,
+  });
+  try {
+    const storage = await openNodeSqliteStorage(statePath);
+    const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
+    let previousId: ConversationId;
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      previousId = await root.commit(async (tx) => {
+        const index = await tx.doc(legacyIndex, root.id);
+        const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        index[legacySession] = id;
+        index[missingSession] = missingId;
+        return id;
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+
+    await withAgent(statePath, [fauxAssistantMessage("Recovered"), fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
+      const request = {
+        question: "What changed?",
+        snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
+        replyHistory: [],
+        signal: AbortSignal.timeout(10_000),
+      };
+      assert.equal(await agent.ask({ ...request, sessionKey: missingSession, requestId: "missing" }), "Recovered");
+      assert.equal(await agent.ask({ ...request, sessionKey: legacySession, requestId: "legacy" }), "Existing");
+      assert.equal(await agent.ask({ ...request, sessionKey: newSession, requestId: "new" }), "New");
+      assert.equal(await agent.ask({ ...request, sessionKey: missingSession, requestId: "missing" }), "Recovered");
+    });
+    assert.equal(warn.mock.callCount(), 1);
+    assert.ok(String(warn.mock.calls[0].arguments[0]).includes(missingSession));
+
+    const db = new DatabaseSync(statePath, { readOnly: true });
+    try {
+      const rows = db.prepare(`
+        SELECT json_extract(documents.key_value, '$') AS key, document_revisions.content AS content
+        FROM documents JOIN document_revisions ON documents.id = document_revisions.document_id
+        WHERE documents.kind = ? AND documents.family = 1
+        ORDER BY documents.key_value
+      `).all(JSON.stringify("discord.session-conversation"));
+      assert.deepEqual(rows.map(({ key }) => key), [legacySession, missingSession, newSession]);
+      const ids = rows.map(({ content }) => JSON.parse(String(content)).id);
+      assert.equal(ids[0], previousId);
+      assert.ok(!ids.includes(missingId));
+      assert.equal(new Set(ids).size, 3);
+    } finally {
+      db.close();
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -140,7 +206,13 @@ test("the shared agent announces only new events and retries a saved Discord sen
       return fauxAssistantMessage([fauxText("project announcement")]);
     };
     const reply: FauxResponseFactory = (context) => {
-      assert.match(JSON.stringify(context.messages), /What changed/);
+      const input = context.messages.findLast(({ role }) => role === "user")?.content;
+      assert.ok(typeof input === "string");
+      assert.deepEqual(JSON.parse(input), {
+        question: "What changed?",
+        githubSnapshot: snapshot,
+        replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
+      });
       assert.doesNotMatch(JSON.stringify(context.messages), /project announcement/);
       return fauxAssistantMessage([fauxText("project answer")]);
     };
@@ -156,10 +228,11 @@ test("the shared agent announces only new events and retries a saved Discord sen
       try {
         await feed.tick(snapshot, signal);
         assert.equal(await agent.ask({
-          sessionKey: "guild:channel:user",
-          requestId: "ask-1",
+          sessionKey: "guild:channel:user:scope:message-2",
+          requestId: "message-2",
           question: "What changed?",
           snapshot,
+          replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
           signal,
         }), "project answer");
       } finally {

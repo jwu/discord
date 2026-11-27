@@ -4,7 +4,7 @@
 
 ## 现有服务和开发环境
 
-- 开发版 Bot 通过 Discord Gateway 接收 `/ask`，按频道订阅的轮询间隔读取配置的 GitHub 仓库，并用同一个 Pi Durable 实例生成即时播报、定时汇总和回答。它只需出站连接，未注册 Shell 或文件工具。可选 `GITHUB_TOKEN` 的仓库权限也适用于问答，配置仓库时应考虑项目频道成员的可见范围。
+- Bot 使用 Discord Gateway 的 `Guilds`、`GuildMessages` 和 `MessageContent` intents 接收服务器消息。在 Developer Portal 的 **Bot > Privileged Gateway Intents** 中开启 **Message Content Intent**。Bot 按频道配置的间隔轮询 GitHub 仓库，并用同一个 Pi Durable 实例生成即时播报、定时汇总和回答。它只需出站连接，未注册 Shell 或文件工具。可选 `GITHUB_TOKEN` 的仓库权限也适用于问答，配置仓库时应考虑项目频道成员的可见范围。
 - 开发机当前能连接局域网内多台设备的 SSH 端口，并运行着 Tailscale。此前三次 SSH 登录尝试均在主机密钥校验阶段终止，尚未进入账号认证。SSH 登录失败不能证明网络已隔离。
 - 开发会话以 `jwu` 运行，能读取其 `~/.ssh` 目录，且账号属于 `docker` 和 `wheel` 组。现场检查发现宿主机的 `22`、`7890`、`9090` 在通配地址监听。实际可达范围尚未验证，部署时以目标主机的监听地址和防火墙规则为准。
 
@@ -18,4 +18,4 @@
 
 - 从容器测试 Discord REST、Gateway WebSocket、GitHub Events 和 Magpie 问答。服务只需要出站连接。
 - 检查容器网络接口与挂载，并验证出口拒绝宿主机、局域网、Tailscale、其他网站和 Magpie 管理接口。
-- 使用配置频道和其他频道验证 `/ask` 的适用范围。若要限定频道内的用户或角色，在 Discord 配置应用命令权限。
+- 给 Bot 授予 **View Channel**、**Send Messages**、**Read Message History** 和 **Send Messages in Threads**。在已订阅频道及其下属线程验证 @ Bot 和直接回复均能触发问答，并确认未订阅频道没有回复。应用命令权限无法限制消息触发。用频道和线程的访问及发言权限控制可参与问答的成员。

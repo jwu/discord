@@ -6,7 +6,7 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 正式部署只使用已在 GitHub 发布的稳定 Release，版本 tag 采用 `vX.Y.Z`。部署前以 GitHub Release 的发布状态为准。
 
-1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的 `/ask` 和播报验收。
+1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的消息问答和播报验收。
 2. 将通过验收的提交推送到 `main`，在 GitHub 发布一个指向该提交的稳定 Release。
 3. 在部署主机指定该 Release 的 tag，验证发布状态，从 tag 对应的干净源码构建和安装。发布 Release 后，由部署人员单独启动部署。
 
@@ -50,7 +50,7 @@ systemctl --user daemon-reload
 podman tag "$release_image" localhost/discord-project-bot:local
 ```
 
-Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。问答库继续使用原路径。
+Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。启动日志应显示 Pi Durable 打开 `/state/discord-ask.messages.sqlite3`。普通 `.sqlite3` 后缀会替换为 `.messages.sqlite3`，其余文件名会追加 `.messages.sqlite3`。常规部署应配置基础路径，由程序派生运行文件名。显式配置以 `.messages.sqlite3` 结尾的路径会直接打开该文件，因此该路径必须指向新版问答库。`/state/custom` 与 `/state/custom.sqlite3` 都会得到 `/state/custom.messages.sqlite3`，请避免多个实例使用同一派生路径。把新库纳入备份和监控，旧库留在原路径以备回滚。
 
 频道可用 `pollIntervalSeconds` 覆盖全局轮询间隔，并用 `events` 对象为指定类型设置定时汇总。更新配置后重启 Bot 即可应用。已有汇总窗口及待发摘要保存在对应频道的 `STATE_PATH` 派生文件中。即时批次在尚未发送或明确未送达时仍按事件时间过期，汇总事件只在入队时检查时效。切换播报模式后，待发事件沿用入队时的模式。 [频道订阅配置](../README.md#频道订阅)
 
@@ -105,4 +105,5 @@ Bot 收到停止信号后会中止轮询和正在进行的问答处理，关闭 
 
 - 用 `podman inspect discord-project-bot` 确认网络模式为 `none`，并验证容器没有到宿主机、局域网或 Tailscale 的直接网络路由。
 - 验证出口只接收 Discord REST、Discord Gateway 和 GitHub API 的目标地址。验证 Magpie 模型接口可用以及管理接口拒绝访问。
-- 在配置频道试 `/ask`，确认模型回复。首轮初始化的仓库只记录基线，之后发现新事件才播报。配置了定时汇总的频道应在到期后的轮询中收到合并摘要。重启后检查汇总窗口、播报去重和问答会话状态都保留。
+- 在已订阅频道及其线程中 @ Bot 提问，然后关闭回复提醒并直接回复 Bot 的答案，确认都在原频道或线程收到回答。确认未订阅频道中的 @ 保持静默。
+- 首轮初始化的仓库只记录基线，之后发现新事件才播报。配置了定时汇总的频道应在到期后的轮询中收到合并摘要。重启后检查汇总窗口和播报去重，并回复重启前的 Bot 消息验证续聊。

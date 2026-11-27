@@ -6,7 +6,9 @@
 !bot_settings.ts
 !bot_shutdown.ts
 !discord_bot.ts
+!discord_mention.ts
 !discord_publish.ts
+!discord_reply.ts
 !project_agent.ts
 !project_channels.ts
 !project_feed.ts

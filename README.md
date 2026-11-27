@@ -1,10 +1,10 @@
 # GitHub 项目动态 Bot
 
-一个 Node.js 进程运行 Discord Bot 和 Pi Durable。每个项目频道可以订阅一批 GitHub 仓库，Bot 即时播报或定时汇总这些仓库的新事件。频道成员可以通过 `/ask` 查询同一批仓库的近期动态。问答上下文按服务器、频道、提问者和订阅仓库集合保存。
+一个 Node.js 进程运行 Discord Bot 和 Pi Durable。每个项目频道可以订阅一批 GitHub 仓库，Bot 即时播报或定时汇总这些仓库的新事件。频道成员可以 @ Bot 查询同一批仓库的近期动态，也可以直接回复 Bot 的消息继续提问。问答从当前频道或线程的回复链获取上下文。
 
 ## 开发运行
 
-需要 Node.js 24+。`npm start` 直接运行 TypeScript 入口，无需预编译。在 Discord Developer Portal 创建应用，用 `bot` 与 `applications.commands` 安装范围将它加入服务器。Bot 需要能查看目标频道并发送消息。开启 Discord 开发者模式后，复制服务器和频道的 ID。 [Discord Developer Portal](https://discord.com/developers/applications)
+需要 Node.js 24+。`npm start` 直接运行 TypeScript 入口，无需预编译。在 Discord Developer Portal 创建应用，用 `bot` 安装范围将它加入服务器。在 **Bot > Privileged Gateway Intents** 中开启 **Message Content Intent**。给 Bot 授予 **View Channel**、**Send Messages**、**Read Message History** 和 **Send Messages in Threads** 权限。开启 Discord 开发者模式后，复制服务器和频道的 ID。 [Discord Developer Portal](https://discord.com/developers/applications)
 
 仓库根目录的 `./settings.test.json` 用于测试，`./settings.json` 用于正式部署。部署时把正式配置复制到目标主机的 `~/.config/discord-bot/settings.json`。两份文件各自包含凭据和运行设置，并由 Git 忽略。下面是本地测试示例。将 Token 和 Discord ID 换成实际值，并把文件权限设为 `0600`。
 
@@ -33,15 +33,15 @@ npm start -- ./settings.test.json
 
 示例使用本机 Magpie，默认地址为 `http://127.0.0.1:3425/v1`，默认模型为 `group/workhorse`。请先启动 Magpie。使用 OpenAI 直连时，把 `DISCORD_MODEL_PROVIDER` 设为 `openai` 并提供 `OPENAI_API_KEY`。
 
-启动后，Bot 会注册服务器命令 `/ask` 并立即轮询所有订阅频道。在配置的频道试问「最近有哪些 PR 关闭了？」或「最近发了哪个版本？」。仓库首次轮询只记录基线，后续发现的新事件才会播报。Bot 处理 Push、PR 新建／重开／关闭、Issue 新建／重开／关闭和 Release。PR 事件明确提供合并状态时，播报才会标明已合并。
+启动后，Bot 会立即轮询所有订阅频道。在配置的频道发送「@Bot 最近有哪些 PR 关闭了？」。直接回复 Bot 的答案即可续聊，关闭回复提醒也能触发。仓库首次轮询只记录基线，后续发现的新事件才会播报。
 
 | 可选配置 | 用途 |
 | --- | --- |
-| `GITHUB_TOKEN` | 提高 GitHub 请求额度，或读取凭据有权访问的仓库。频道成员可以通过播报和 `/ask` 看到该频道订阅的仓库动态。 |
+| `GITHUB_TOKEN` | 提高 GitHub 请求额度，或读取凭据有权访问的仓库。频道成员可以通过播报和提问看到该频道订阅的仓库动态。 |
 | `POLL_INTERVAL_SECONDS` | 频道播报轮询的默认间隔，默认 300 秒。设为 60 到 2147483 之间的 JSON 整数。 |
 | `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报事件年龄上限，单位为分钟，默认 60。入队时适用于所有类型，即时待发批次在发送结果仍可确定为未送达时也会检查。 |
 | `STATE_PATH` | 播报 SQLite 的基础路径，默认 `github-discord.sqlite3`。每个频道的文件名会加入频道 ID。 |
-| `DISCORD_ASK_STATE_PATH` | Pi Durable 的对话和任务 SQLite 路径，默认 `discord-ask.sqlite3`。 |
+| `DISCORD_ASK_STATE_PATH` | Pi Durable 的 SQLite 路径，默认配置值 `discord-ask.sqlite3`。`:memory:` 使用内存库。已有 `.messages.sqlite3` 后缀时直接使用，末尾是 `.sqlite3` 时替换为 `.messages.sqlite3`，其余路径追加 `.messages.sqlite3`。 |
 | `DISCORD_MODEL_PROVIDER` | `openai` 或 `magpie`，默认 `openai`。 |
 | `DISCORD_ASK_MODEL` | 播报和问答共用的模型 ID。OpenAI 默认 `gpt-5-mini`，Magpie 默认 `group/workhorse`。 |
 | `MAGPIE_BASE_URL` | Magpie 的 Chat Completions API 地址，默认 `http://127.0.0.1:3425/v1`。 |
@@ -56,11 +56,13 @@ npm start -- ./settings.test.json
 
 `pollIntervalSeconds` 为频道设置独立的轮询间隔，取值为 60 到 2147483 之间的 JSON 整数。省略该字段、使用仓库数组或沿用 `DISCORD_CHANNEL_ID` 与 `GITHUB_REPOS` 的环境变量写法时，频道使用全局 `POLL_INTERVAL_SECONDS`。每个频道从本轮处理完成时开始计时。
 
-同一个仓库可以出现在多个频道的订阅中。Bot 合并同一轮到期的频道，共享仓库在该轮只拉取一次。各频道独立判断哪些事件需要播报。频道首次订阅仓库时先建立基线。`/ask` 只查询提问频道订阅的仓库，未配置的频道会收到私密提示。
+同一个仓库可以出现在多个频道的订阅中。Bot 合并同一轮到期的频道，共享仓库在该轮只拉取一次。各频道独立判断哪些事件需要播报。频道首次订阅仓库时先建立基线。
+
+问答只在已订阅的频道及其下属线程触发。线程沿用父频道的仓库订阅，回答发送到提问所在的频道或线程。Forum 和 Media 父频道无法订阅，因此它们下属的帖子线程也不在问答范围内。
 
 每个频道使用独立的播报 SQLite 文件。例如，`STATE_PATH` 是 `github-discord.sqlite3` 时，频道 `123456789012345680` 使用 `github-discord.123456789012345680.sqlite3`。迁移旧部署时，把已有播报库备份到原频道对应的文件名，以沿用已见事件和待发队列。[迁移步骤](docs/container-deployment.md#迁移已有播报库)
 
-升级后首次提问会开启新的问答上下文。之后修改频道的订阅仓库集合时也会开启新上下文，以避免沿用已移除仓库的旧问答。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。
+每条提问使用独立会话，最多读取同一频道或线程内最近 8 条回复链消息。回答中的项目事实以最新 GitHub 快照为准。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。
 
 ### 播报事件
 
@@ -92,7 +94,7 @@ npm start -- ./settings.test.json
 | `pull_request_review_comment` | PR diff 上新增行内评论。 |
 | `commit_comment` | commit 上新增评论。 |
 
-省略 `events` 或沿用仓库数组时，默认即时播报 Push、Issue、PR 和 Release。通过 `events` 单独启用评论后，播报会使用 GitHub 提供的评论内容和原文链接。设为 `[]` 或 `{}` 可暂停新播报，`/ask` 仍可查询订阅仓库。
+省略 `events` 或沿用仓库数组时，默认即时播报 Push、Issue、PR 和 Release。通过 `events` 单独启用评论后，播报会使用 GitHub 提供的评论内容和原文链接。设为 `[]` 或 `{}` 可暂停新播报，仍可 @ Bot 查询订阅仓库。
 
 定时汇总按频道和事件类型独立计时。第一条待发事件入队时开启窗口。该频道的轮询开始处理时会冻结到期的窗口，将其中跨仓库的事件合并为一条摘要。当轮新发现的事件进入下一个窗口。频道仍按 `pollIntervalSeconds` 拉取。按配置的计时，首条事件最多等待汇总间隔加一个频道轮询间隔。轮询从上轮处理完成时开始计时，实际送达还受拉取、生成、发送和重试耗时影响。
 
@@ -106,11 +108,11 @@ npm start -- ./settings.test.json
 
 测试和正式实例共用同一个 Discord 应用和 `DISCORD_BOT_TOKEN`。把应用分别安装到两个服务器，两份 `settings.json` 各自配置自己的 `DISCORD_GUILD_ID`、频道订阅和 SQLite 路径。测试实例订阅 `jwu/discord-bot-sandbox`。
 
-并行联调时，两个实例都要运行带服务器过滤的版本。每个实例收到其他服务器的 `/ask` 会直接返回。从仓库根目录用 `npm start -- ./settings.test.json` 启动一个测试实例，然后在测试和正式频道各试一次 `/ask`，确认每个频道只收到一次回复。测试实例完成首轮 GitHub 轮询后，可以向沙盒推送提交验证播报。
+并行联调时，两个实例都要运行带服务器过滤的版本。每个实例只在自己的服务器响应。从仓库根目录用 `npm start -- ./settings.test.json` 启动一个测试实例，然后在测试和正式频道各 @ Bot 提问一次，确认每个频道只收到一次回复。测试实例完成首轮 GitHub 轮询后，可以向沙盒推送提交验证播报。
 
 ## 状态与重启
 
-问答会话库可以继续使用原来的 `DISCORD_ASK_STATE_PATH`。每份状态只由一个 Bot 实例写入。
+升级后，Pi Durable 默认使用 `discord-ask.messages.sqlite3`，启动日志会显示实际路径。`/state/custom` 和 `/state/custom.sqlite3` 都会解析到 `/state/custom.messages.sqlite3`，请为不同实例选择不同的派生路径。常规部署应配置基础路径，由程序派生运行文件名。仅在明确选择新版问答库时，才把 `DISCORD_ASK_STATE_PATH` 显式设为以 `.messages.sqlite3` 结尾的路径。把新库纳入备份和监控，旧会话库保存在原路径以备回滚。续聊从 Discord 回复链获取上下文。每份状态只由一个 Bot 实例写入。
 
 待播报事件、汇总窗口的到期时间和生成后的摘要都会落盘。单次发送最多等待 30 秒。成功后删除待发批次，播报库仍打开时也会处理晚到的结果。若本地暂时无法写入，Bot 会记住已知结果并在后续轮询重试写入，已确认送达的批次不会再次发送。
 
@@ -118,7 +120,7 @@ npm start -- ./settings.test.json
 
 订阅被移除时，Bot 会从尚未尝试发送或明确未送达的批次中滤掉相应事件。有剩余事件的汇总窗口沿用原到期时间。暂停期间仍会重试结果未知的批次，其余批次留待恢复订阅后再过滤和发送，即时批次在暂停期间整批过期后会删除。
 
-重试的去重保证限于 Discord 的 nonce 去重时间窗。若 Discord 已接受消息、本地仍未确认，且恢复重试时已超出去重时间窗，可能重复播报。Pi Durable 会保留问答上下文，重启时尚未发送的 Discord 交互回复不会自动补发。
+重试的去重保证限于 Discord 的 nonce 去重时间窗。若 Discord 已接受消息、本地仍未确认，且恢复重试时已超出去重时间窗，可能重复播报。Pi Durable 按消息 ID 对同一提问去重。重启时尚未发送的 Discord 问答回复不会自动补发。
 
 用 `npm run typecheck` 运行严格类型检查。用 `npm test` 离线验证旧库兼容、播报补发、频道订阅与轮询调度、汇总窗口与会话隔离、问答持久化。
 

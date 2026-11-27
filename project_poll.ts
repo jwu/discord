@@ -84,8 +84,9 @@ export async function pollProjectChannels(
 
 export async function runProjectPoll(
   channels: readonly ProjectPollChannel[],
-  { wait = (delayMs, signal) => sleep(delayMs, undefined, { signal }), ...options }: PollOptions & {
+  { wait = (delayMs, signal) => sleep(delayMs, undefined, { signal }), beforeClose, ...options }: PollOptions & {
     wait?: (delayMs: number, signal: AbortSignal) => Promise<void>;
+    beforeClose?: () => Promise<unknown> | undefined;
   },
 ) {
   const scheduled: ScheduledProjectChannel[] = channels.map((channel) => ({ ...channel, nextAt: 0 }));
@@ -98,6 +99,10 @@ export async function runProjectPoll(
   } catch (error) {
     if (!signal.aborted) throw error;
   } finally {
-    for (const { feed } of scheduled) feed?.close();
+    try {
+      await beforeClose?.();
+    } finally {
+      for (const { feed } of scheduled) feed?.close();
+    }
   }
 }
