@@ -1,4 +1,4 @@
-import fs, { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ const read = (name) => existsSync(join(root, name)) ? readFileSync(join(root, na
 const write = (name, data) => writeFileSync(join(root, name), data);
 const remove = (name) => rmSync(join(root, name), { force: true });
 const output = (data) => console.log(data);
+const notifyCheckpoint = (name, path) => writeSync(3, `${JSON.stringify([name, path])}\n`);
 const property = args.find((arg) => arg.startsWith("--property="))?.split("=")[1];
 
 appendFileSync(join(root, "commands"), `${command} ${args[0] ?? ""} ${args[1] ?? ""}\n`);
@@ -85,7 +86,7 @@ switch (command) {
     }
     if (read("fail-pointers") && args.at(-1) === join(releases, "active")) process.exit(42);
     if (read("hold-settings-rename") && args.at(-1).endsWith("/settings.json")) {
-      write("settings-temp", args.at(-2));
+      notifyCheckpoint("settings-temp", args.at(-2));
       while (read("hold-settings-rename")) await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const result = spawnSync("/bin/mv", args.map((arg) => arg === "-Tf" ? "-f" : arg).filter((arg) => arg !== "-T"), { stdio: "inherit" });
@@ -139,7 +140,7 @@ switch (command) {
       case "build": {
         if (read("fail-build")) process.exit(125);
         if (read("hold-build")) {
-          write("build-held", join(args.at(-1), ".."));
+          notifyCheckpoint("build-held", join(args.at(-1), ".."));
           while (read("hold-build")) {
             await new Promise((resolve) => setTimeout(resolve, 20));
           }

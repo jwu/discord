@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs, { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { Readable } from "node:stream";
 import test from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { checkSettings } from "../check_settings.ts";
 import { channelScopedFeedTables, migrateFeed } from "../migrate_feed.ts";
@@ -148,6 +150,7 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
   const start = (mode: string, settings: unknown) => {
     const child = spawn("/bin/bash", [script, mode, checkout, mode === "rollback" ? "" : "v1.2.3"], {
       detached: true,
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
       env: { ...process.env, HOME: home, PATH: `${path}:/usr/bin:/bin`, XDG_CONFIG_HOME: "", XDG_DATA_HOME: "", STUB_ROOT: root, STUB_REPO: repo },
     });
     const result = new Promise<{ status: number | null; stdout: string; stderr: string }>((done, fail) => {
@@ -163,20 +166,31 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
         done({ status, stdout, stderr });
       });
     });
-    return { child, result };
+    async function waitForCheckpoint(name: string) {
+      const input = child.stdio[3];
+      assert.ok(input instanceof Readable);
+      const lines = createInterface({ input });
+      const deadline = AbortSignal.timeout(60_000);
+      try {
+        const [line] = await Promise.race([
+          once(lines, "line", { signal: deadline }),
+          result.then(({ status, stderr }) => assert.fail(`Deploy exited with ${status} before ${name}\n${stderr}`)),
+        ]);
+        const [checkpoint, checkpointPath] = JSON.parse(line) as [string, string];
+        assert.equal(checkpoint, name);
+        return checkpointPath;
+      } catch (error) {
+        if (deadline.aborted) assert.fail(`Deploy did not reach ${name} within 60 seconds`);
+        throw error;
+      } finally {
+        lines.close();
+      }
+    }
+    return { child, result, waitForCheckpoint };
   };
   const run = (mode = "deploy", settings: unknown = validSettings) => start(mode, settings).result;
   const pointer = (key: string) => readFileSync(join(releases, "active"), "utf8").split("\n").find((line) => line.startsWith(`${key} `))!.split(" ")[1];
   return { releases, files, database, mark, read, unmark, start, run, pointer };
-}
-
-async function waitForMarker(env: ReturnType<typeof fixture>, name: string) {
-  for (let attempt = 0; attempt < 400; attempt++) {
-    const value = env.read(name);
-    if (value) return value;
-    await sleep(25);
-  }
-  assert.fail(`Fixture did not reach ${name}`);
 }
 
 const channelA = "123456789012345679";
@@ -1093,11 +1107,11 @@ test("HUP clears staged settings before the switch, and INT and TERM roll back d
     const switching = signal !== "SIGHUP";
     const hold = switching ? "hold-settings-rename" : "hold-build";
     env.mark(hold, "yes");
-    const { child, result } = env.start("deploy", validSettings);
+    const { child, result, waitForCheckpoint } = env.start("deploy", validSettings);
     let temporary: string;
     try {
-      const marker = await waitForMarker(env, switching ? "settings-temp" : "build-held");
-      temporary = switching ? marker : join(marker, "settings.json");
+      const checkpointPath = await waitForCheckpoint(switching ? "settings-temp" : "build-held");
+      temporary = switching ? checkpointPath : join(checkpointPath, "settings.json");
       assert.equal(statSync(temporary).mode & 0o777, 0o600);
       assert.ok(child.pid);
       process.kill(-child.pid, signal);
@@ -1120,15 +1134,15 @@ test("HUP clears staged settings before the switch, and INT and TERM roll back d
 test("concurrent deployments cannot enter the build while the lock is held", async (context) => {
   const env = fixture(context);
   env.mark("hold-build", "yes");
-  const first = env.run("dry-run");
+  const first = env.start("dry-run", validSettings);
   try {
-    await waitForMarker(env, "build-held");
+    await first.waitForCheckpoint("build-held");
     const second = await env.run();
     assert.equal(second.status, 75, second.stderr);
     assert.match(second.stderr, /持有锁/);
     assert.equal(env.read("transitions"), "");
   } finally {
     env.unmark("hold-build");
-    assert.equal((await first).status, 0);
+    assert.equal((await first.result).status, 0);
   }
 });
