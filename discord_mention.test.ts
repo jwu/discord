@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { untilAborted, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
-import { openProjectAgent } from "./project_agent.ts";
+import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { loadProjectPrompts } from "./project_prompts.ts";
 
 const botId = "123";
@@ -452,20 +452,66 @@ test("shutdown immediately stops typing and releases a handler waiting for Disco
   await active;
 });
 
-test("an unavailable snapshot and a model error send fallback replies", async () => {
-  const unavailable = harness({ fetchActivity: async () => ({
-    ...snapshot, repositories: [{ repo: "owner/repo", unavailable: "HTTP 503" }],
-  }) });
-  await unavailable.receive();
-  assert.deepEqual(unavailable.questions, []);
-  assert.match(unavailable.replies[0].options.content ?? "", /暂时无法获取 GitHub/);
+const unavailableSnapshot = { ...snapshot, repositories: [{ repo: "owner/repo", unavailable: "HTTP 503" }] };
 
+test("passes snapshots with all repositories unavailable, no events, or partial failures to ask", async () => {
+  const unavailable = { repo: "owner/unavailable", unavailable: "HTTP 503" };
+  const empty = { repo: "owner/repo", events: [] };
+  for (const repositories of [[unavailable], [empty], [empty, unavailable]]) {
+    const { receive, questions, replies } = harness({
+      subscriptions: new Map([["channel", { repos: repositories.map(({ repo }) => repo), askScope: "scope" }]]),
+      fetchActivity: (repos, signal, limit) => fetchProjectActivity(repos, {
+        signal, limit, fetcher: async (url) => String(url).includes("/owner/unavailable/")
+          ? new Response(null, { status: 503 })
+          : Response.json([]),
+      }),
+    });
+    await receive({ content: `<@${botId}> hello` });
+    assert.deepEqual(questions.map(({ question, snapshot }) => ({ question, repositories: snapshot.repositories })), [
+      { question: "hello", repositories },
+    ]);
+    assert.equal(replies[0].options.content, "Answer");
+  }
+});
+
+test("passes a directly referenced legacy GitHub fallback to ask during another outage", async () => {
+  const content = "暂时无法获取 GitHub 项目动态，请稍后再试。";
+  const { receive, questions, replies } = harness({
+    fetchActivity: async () => unavailableSnapshot,
+    fetchMessage: async () => ({ ...botMessage, type: MessageType.Reply, content }),
+  });
+  await receive({ content: "什么意思", reference: botReference, type: MessageType.Reply });
+  assert.equal(questions[0].question, "什么意思");
+  assert.deepEqual(questions[0].replyHistory, [
+    { authorType: "bot", authorId: botId, messageId: botMessage.id, content },
+  ]);
+  assert.equal(replies[0].options.content, "Answer");
+});
+
+test("reports model errors after receiving an unavailable snapshot", async () => {
   const error = new Error("model unavailable");
   const failures: unknown[] = [];
-  const failed = harness({ ask: async () => { throw error; }, onError: (failure) => failures.push(failure) });
-  await failed.receive();
+  const { receive, replies } = harness({
+    fetchActivity: async () => unavailableSnapshot,
+    ask: async () => { throw error; },
+    onError: (failure) => failures.push(failure),
+  });
+  await receive();
   assert.deepEqual(failures, [error]);
-  assert.match(failed.replies[0].options.content ?? "", /暂时无法生成回答/);
+  assert.match(replies[0].options.content ?? "", /暂时无法生成回答/);
+});
+
+test("reports unexpected fetch errors through the existing error handler", async () => {
+  const error = new Error("fetch failed");
+  const failures: unknown[] = [];
+  const { receive, questions, replies } = harness({
+    fetchActivity: async () => { throw error; },
+    onError: (failure) => failures.push(failure),
+  });
+  await receive();
+  assert.deepEqual(questions, []);
+  assert.deepEqual(failures, [error]);
+  assert.match(replies[0].options.content ?? "", /暂时无法生成回答/);
 });
 
 test("shutdown aborts active model requests and suppresses new replies", async () => {

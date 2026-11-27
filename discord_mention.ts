@@ -111,19 +111,15 @@ export function createMentionHandler(
             readReplyHistory(message, botId, fetchMessage, historyDeadline, firstReply),
           ]);
           deadline.throwIfAborted();
-          if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
-            answer = "暂时无法获取 GitHub 项目动态，请稍后再试。";
-          } else {
-            const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
-            answer = await ask({
-              sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline,
-              onCancellation: (stop) => {
-                const confirmed = confirmCancellation(stop, shutdown, onError).finally(release);
-                const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);
-                cancellation = untilAborted(waitDeadline, () => confirmed);
-              },
-            }) || "暂时无法生成回答，请稍后再试。";
-          }
+          const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
+          answer = await ask({
+            sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline,
+            onCancellation: (stop) => {
+              const confirmed = confirmCancellation(stop, shutdown, onError).finally(release);
+              const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);
+              cancellation = untilAborted(waitDeadline, () => confirmed);
+            },
+          }) || "暂时无法生成回答，请稍后再试。";
         } catch (error) {
           if (deadline.aborted || error instanceof ConversationBusy) {
             answer = "这次未能及时取得回答。如果 Agent 仍在处理，请稍后再试。";
