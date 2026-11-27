@@ -736,6 +736,45 @@ test("release announcements prioritize local notes, preserve event facts on enri
   assert.deepEqual(sent[0], sent[1]);
 });
 
+test("release notes ignore empty Markdown templates and changelog footers without discarding descriptions or names", async () => {
+  const repo = "owner/project";
+  const fullChangelog = "[Full Changelog](https://bad.invalid/history)";
+  const versionRange = "**Full Changelog**: [v1...v2](https://bad.invalid/compare/v1...v2)";
+  const template = "## 🚀 新增功能\n- [ ] TBD\n## Bug fixes\n1. TBD\n## 其他改动\n2) 待填写";
+  const withDetails = `## 新增\n[预览现在支持字幕](https://bad.invalid/details)\n${versionRange}`;
+  const commaText = `新增插件注册逻辑，${"保留原有调用方式并更新插件说明".repeat(85)}`;
+  const unbrokenText = "扩展缓存一致性校验".repeat(140);
+  const events = [
+    releaseEvent(repo, "link-only", 1, { releaseBody: fullChangelog }),
+    releaseEvent(repo, "compare-only", 2, { releaseBody: versionRange }),
+    releaseEvent(repo, "empty-template", 3, { releaseBody: template }),
+    releaseEvent(repo, "with-description", 4, { title: "Release Notes", releaseBody: withDetails }),
+    releaseEvent(repo, "long-comma", 5, { title: "🚀", releaseBody: commaText }),
+    releaseEvent(repo, "long-unbroken", 6, { releaseBody: unbrokenText }),
+  ];
+  const gets: number[] = [];
+  await withAgent(":memory:", [(context) => {
+    const notes: ProjectEvent[] = summaryModelInput(context).newEvents;
+    assert.deepEqual(notes.slice(0, 4).map(({ releaseBody }) => releaseBody), ["修复缓存。", "修复缓存。", undefined, "## 新增\n[预览现在支持字幕]"]);
+    assert.deepEqual(notes.slice(3, 5).map(({ title }) => title), ["Release Notes", "🚀"]);
+    for (const [index, original] of [[4, commaText], [5, unbrokenText]] as const) {
+      const body = notes[index].releaseBody;
+      assert.ok(body && body.length > 500 && body.length <= 1_000 && body.isWellFormed());
+      assert.ok(original.startsWith(body));
+    }
+    return fauxAssistantMessage("release summary");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, requestId: "templates", batchId: "templates", attempt: 0,
+      lookupDetails: true, signal: AbortSignal.timeout(5_000) }), "release summary");
+  }, { fetcher: async (url) => {
+    const id = Number(String(url).split("/").at(-1));
+    gets.push(id);
+    const release = publishedRelease(repo, id);
+    return Response.json(id === 3 ? { ...release, body: `${template}\n**完整变更日志**：[查看详情](https://bad.invalid/compare)` } : release);
+  } });
+  assert.deepEqual(gets, [1, 2, 3]);
+});
+
 test("release lookup rejects unrelated, unpublished or redirected notes and stops after rate limiting", async () => {
   const repo = "owner/project";
   const restricted = [

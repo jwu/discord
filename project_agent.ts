@@ -121,17 +121,30 @@ function pullRequestText(value: unknown, field: "title" | "body", token?: string
   if (text?.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim()) return text;
 }
 
-const releasePlaceholder = /^(?:tbd|todo|n\/?a|none|no changes|no release notes(?: provided)?|release notes|what['’]s changed|full changelog|无|暂无(?:说明|更新|变更)?|待补充|更新说明|发布说明|完整更新日志)$/i;
+const releasePlaceholder = /^(?:tbd|todo|n\/?a|none|no changes|no release notes(?: provided)?|无(?:说明|更新|变更)?|暂无(?:发布说明|说明|更新|变更)?|待(?:补充|填写))$/i;
+const releaseHeading = /^(?:release notes|what['’]s (?:changed|new)|(?:new )?features|added|changes|fixes|bug fixes|other changes|更新说明|发布说明|新增(?:功能)?|修复(?:问题)?|问题修复|其他(?:改动|变更))$/i;
+const releaseChangelog = /^\[?(?:full changelog|changelog|完整(?:更新|变更)(?:日志|记录))\]?(?:\s*[:：]\s*(?:\[?(?:[^\s\[\]]+\.{2,3}[^\s\[\]]+|view changelog|查看(?:详情|完整日志|更新日志))\]?)?)?$/i;
 
-function hasReleaseText(line: string) {
-  const plain = line.replace(/\[(?:链接已省略|已隐藏| |x)\]/gi, "").replace(/^[\s#>*_+`(-]+|[\s:：.!。…*_`)-]+$/g, "");
-  return /[\p{L}\p{N}]/u.test(plain) && !releasePlaceholder.test(plain);
+function releaseNoteKind(line: string) {
+  const plain = line.replace(/\[(?:链接已省略|已隐藏)\]/g, "").replace(/[*_`]/g, "")
+    .replace(/^[\s#>+\-\p{Extended_Pictographic}\uFE0F]*(?:\d+[.)]\s+)?(?:\[[ x]\]\s*)?/iu, "")
+    .replace(/[\s#!。.…\p{Extended_Pictographic}\uFE0F]+$/gu, "");
+  const label = plain.replace(/^[\s[(]+|[\s\]):：]+$/g, "");
+  if (!/[\p{L}\p{N}]/u.test(label) || releasePlaceholder.test(label) || releaseChangelog.test(plain)) return;
+  return releaseHeading.test(label) ? "heading" : "detail";
 }
 
 function releaseText(value: unknown, field: "title" | "body", token?: string) {
   if (typeof value !== "string") return;
   const limit = field === "title" ? 240 : 1_000;
-  let input = detailPrefix(value, limit * 2);
+  const inputLimit = limit * 2;
+  let input = value.slice(0, inputLimit);
+  if (value.length > inputLimit) {
+    // Do not keep a partly captured credential or URL from the raw input.
+    const boundary = input.search(/(?:\s|(?<=[。！？；，、：]))[^\s。！？；，、：]*$/u);
+    if (boundary !== -1) input = input.slice(0, boundary);
+    else if (!/^\p{Script=Han}+$/u.test(input)) return;
+  }
   // Redact the configured credential before removing markup that could contain part of it.
   if (token) input = input.replaceAll(token, "[已隐藏]");
   input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
@@ -140,12 +153,20 @@ function releaseText(value: unknown, field: "title" | "body", token?: string) {
   // Allow redaction markers to expand the bounded input before truncating the cleaned output.
   const redacted = githubText(input, limit * 2 * "[链接已省略]".length);
   if (!redacted) return;
-  const cleaned = redacted
+  let cleaned = redacted
     .replace(/\b(?:gh[pousr]_[a-z\d]+|github_pat_[a-z\d_]+)\b/gi, "[已隐藏]")
     .replace(/\b(?:https?|ftp):[^\s<>"'`]+/gi, "[链接已省略]")
-    .split(/\r?\n/).filter(hasReleaseText).join("\n").trim();
-  const text = detailPrefix(cleaned, limit).trim().toWellFormed();
-  if (text.split(/\r?\n/).some(hasReleaseText)) return text;
+    .trim();
+  if (field === "body") cleaned = cleaned.split(/\r?\n/).filter(releaseNoteKind).join("\n").trim();
+  let output = cleaned.slice(0, limit);
+  if (cleaned.length > limit) {
+    const boundary = output.search(/(?:\s|(?<=[。！？；，、：]))[^\s。！？；，、：]*$/u);
+    // An early separator should not discard most of an otherwise readable prefix.
+    if (boundary >= limit / 2) output = output.slice(0, boundary);
+  }
+  const text = output.trim().toWellFormed();
+  if (field === "title") return text.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim() ? text : undefined;
+  if (text.split(/\r?\n/).some((line) => releaseNoteKind(line) === "detail")) return text;
 }
 
 function githubRepository(value: unknown) {
