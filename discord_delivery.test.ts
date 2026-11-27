@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { DiscordAPIError, REST } from "discord.js";
+import { BOT_READY_MARKER, logReady } from "./bot_ready.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
 import type { ProjectEvent, ProjectSnapshot } from "./project_agent.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
@@ -271,6 +272,58 @@ test("a failed tick keeps the short retry when an unconfirmed send exists or its
   assert.deepEqual(channels.map(({ nextAt }) => nextAt), [60_100, 60_100, 2_147_483_100]);
   assert.deepEqual(errors, [tickError, tickError, queryError, tickError]);
 });
+
+for (const scenario of ["all feeds fail", "one feed opens", "a feed opens on retry"] as const) {
+  test(`readiness logs when ${scenario}`, async (context) => {
+    const directory = await mkdtemp(join(tmpdir(), "discord-feed-readiness-"));
+    context.after(() => rm(directory, { recursive: true, force: true }));
+    const shutdown = new AbortController();
+    const firstChannelId = channelId;
+    const secondChannelId = "123456789012345679";
+    let now = 0;
+    const openings: [string, number][] = [];
+    const logs: { level: "log" | "warn"; message: string; opened: number }[] = [];
+    for (const level of ["log", "warn"] as const) {
+      context.mock.method(console, level, (message: string) => logs.push({ level, message, opened: openings.length }));
+    }
+    const channels = [firstChannelId, secondChannelId].map((id, index) => ({
+      channelId: id, repos: [repo], pollIntervalSeconds: (index + 1) * 60,
+      openFeed: () => {
+        openings.push([id, now]);
+        return openProjectFeed({
+          statePath: join(directory, id, "feed.sqlite3"), channelId: id, repos: [repo],
+          summarize: async () => null, publish: async () => {}, onError() {},
+        });
+      },
+    }));
+    if (scenario === "one feed opens") await mkdir(join(directory, firstChannelId));
+    await runProjectPoll(channels, {
+      signal: shutdown.signal, now: () => now,
+      wait: async (delay) => {
+        if (scenario === "a feed opens on retry" && now === 0) await mkdir(join(directory, firstChannelId));
+        if (scenario !== "a feed opens on retry" || now === 120_000) shutdown.abort();
+        now += delay;
+      },
+      fetchActivity: async () => snapshot([]),
+      onOpenError: (_id, error) => assert.match(String(error), /unable to open database file/),
+      onFetchError: assert.ifError,
+      onTickError: assert.ifError,
+      onReady: logReady,
+    });
+    const expectedOpenings: typeof openings = [[firstChannelId, 0], [secondChannelId, 0]];
+    if (scenario === "a feed opens on retry") expectedOpenings.push([firstChannelId, 60_000], [secondChannelId, 120_000]);
+    assert.deepEqual(openings, expectedOpenings);
+    if (scenario === "all feeds fail") {
+      assert.deepEqual(logs, []);
+    } else {
+      const opened = scenario === "one feed opens" ? 2 : 3;
+      assert.deepEqual(logs, [
+        { level: "warn", message: `以下频道的播报状态尚未打开，将继续重试：${secondChannelId}`, opened },
+        { level: "log", message: BOT_READY_MARKER, opened },
+      ]);
+    }
+  });
+}
 
 test("poll shutdown waits for the question drain before closing feeds", async () => {
   const shutdown = new AbortController();

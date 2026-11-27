@@ -5,5 +5,5 @@
 - 项目使用 Node.js 24、TypeScript 和 ESM。常用命令是 `npm run typecheck` 和 `npm test`。新增测试文件时，把它加入 `package.json` 的 `test` 脚本。
 - 新增运行时模块时，同步更新 `Containerfile` 的 `COPY` 和 `.containerignore` 白名单。
 - 按实现、独立审查、修复、复审的顺序协作。未经明确授权，禁止合并到 `main` 或推送。
-- 只通过 `npm run deploy -- vX.Y.Z` 部署 GitHub 上已发布的稳定 Release。禁止手工改动目标机。
+- `npm run deploy -- vX.Y.Z` 是唯一的常规部署方式，只部署 GitHub 上已发布的稳定 Release。手工部署、手工迁移和手工修改正式配置仅作为应急备用，执行前必须经过用户同意。
 - SQLite schema 变更必须向后兼容，迁移必须幂等，并补充从旧数据库升级的测试。

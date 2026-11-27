@@ -87,10 +87,21 @@ test("config validation reuses channel parsing and restricts both database paths
     [{ STATE_PATH: "relative.sqlite3" }, /STATE_PATH/],
     [{ STATE_PATH: "/state/sub/../../outside" }, /STATE_PATH/],
     [{ DISCORD_ASK_STATE_PATH: "/state/" }, /DISCORD_ASK_STATE_PATH/],
+    [{ DISCORD_ASK_STATE_PATH: ":memory:" }, /DISCORD_ASK_STATE_PATH/],
     [{ DISCORD_CHANNEL_REPOS: { [secret]: ["sample/repo"] } }, /DISCORD_CHANNEL_REPOS/],
   ] as const) {
     writeFileSync(path, JSON.stringify({ ...validSettings, ...changes }));
     await assert.rejects(checkSettings(path), (reason: Error) => error.test(reason.message) && !reason.message.includes(secret));
+  }
+});
+
+test("config validation accepts all three spellings of a message database path", async (context) => {
+  const path = join(tempDir(context), "fake-config");
+  for (const filename of ["questions", "questions.sqlite3", "questions.messages.sqlite3"]) {
+    writeFileSync(path, JSON.stringify({ ...validSettings, DISCORD_ASK_STATE_PATH: `/state/${filename}` }));
+    await checkSettings(path);
+    writeFileSync(path, JSON.stringify({ ...validSettings, DISCORD_ASK_STATE_PATH: `/state/../${filename}` }));
+    await assert.rejects(checkSettings(path), /DISCORD_ASK_STATE_PATH/);
   }
 });
 

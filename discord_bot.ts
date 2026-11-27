@@ -88,8 +88,7 @@ async function main() {
         process.exitCode = 1;
         stop();
       });
-      console.log(`已在服务器 ${guildId} 启动，播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
-      logReady();
+      console.log(`已连接服务器 ${guildId}，配置的播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
     } catch (error) {
       if (shutdown.signal.aborted) return;
       console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);
@@ -122,6 +121,7 @@ async function main() {
       onFetchError: (error) => console.error(`GitHub 轮询失败 (${errorName(error)})`),
       onTickError: (error) => console.error(`GitHub 播报处理失败 (${errorName(error)})`),
       beforeClose: () => questionsDone,
+      onReady: logReady,
     });
   }
 

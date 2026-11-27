@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
+import { messageStatePath } from "./discord_mention.ts";
 import { projectChannels } from "./project_channels.ts";
 
 function statePathIsValid(path: string) {
@@ -29,8 +30,9 @@ export async function checkSettings(path: string) {
   if (!statePathIsValid(env.STATE_PATH ?? "") || [...channels.values()].some(({ feedStatePath }) => !statePathIsValid(feedStatePath))) {
     throw new Error("STATE_PATH 和频道播报路径必须是 /state/ 下的绝对文件路径");
   }
-  if (!statePathIsValid(env.DISCORD_ASK_STATE_PATH ?? "")) {
-    throw new Error("DISCORD_ASK_STATE_PATH 必须是 /state/ 下的绝对文件路径");
+  const askStatePath = env.DISCORD_ASK_STATE_PATH ?? "";
+  if (!statePathIsValid(askStatePath) || !statePathIsValid(messageStatePath(askStatePath))) {
+    throw new Error("DISCORD_ASK_STATE_PATH 及其派生的问答库路径必须是 /state/ 下的绝对文件路径");
   }
   const interval = Number(env.POLL_INTERVAL_SECONDS || "300");
   if (!Number.isInteger(interval) || interval < 60 || interval > 2_147_483) {

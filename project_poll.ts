@@ -39,6 +39,7 @@ export function nextProjectPollAt(completedAt: number, pollIntervalSeconds: numb
 export async function pollProjectChannels(
   channels: readonly ScheduledProjectChannel[],
   { signal, fetchActivity, onOpenError, onFetchError, onTickError, now = () => performance.now() }: PollOptions,
+  onFeedsOpened?: () => void,
 ) {
   const { due, delayMs } = planProjectPoll(channels, now());
   if (delayMs > 0) return delayMs;
@@ -54,6 +55,8 @@ export async function pollProjectChannels(
     }
   }
   if (!ready.length) return 0;
+  signal.throwIfAborted();
+  onFeedsOpened?.();
   const repos = [...new Set(ready.flatMap(({ channel }) => channel.repos))];
   const snapshot = await fetchActivity(repos, signal).catch((error: unknown) => {
     signal.throwIfAborted();
@@ -84,16 +87,22 @@ export async function pollProjectChannels(
 
 export async function runProjectPoll(
   channels: readonly ProjectPollChannel[],
-  { wait = (delayMs, signal) => sleep(delayMs, undefined, { signal }), beforeClose, ...options }: PollOptions & {
+  { wait = (delayMs, signal) => sleep(delayMs, undefined, { signal }), beforeClose, onReady, ...options }: PollOptions & {
     wait?: (delayMs: number, signal: AbortSignal) => Promise<void>;
     beforeClose?: () => Promise<unknown> | undefined;
+    onReady?: (failedChannelIds: readonly string[]) => void;
   },
 ) {
   const scheduled: ScheduledProjectChannel[] = channels.map((channel) => ({ ...channel, nextAt: 0 }));
   const { signal } = options;
+  function notifyReady() {
+    const failedChannelIds = scheduled.filter(({ feed }) => !feed).map(({ channelId }) => channelId);
+    onReady?.(failedChannelIds);
+    onReady = undefined;
+  }
   try {
     while (scheduled.length && !signal.aborted) {
-      const delayMs = await pollProjectChannels(scheduled, options);
+      const delayMs = await pollProjectChannels(scheduled, options, onReady && notifyReady);
       if (delayMs > 0) await wait(Math.ceil(delayMs), signal);
     }
   } catch (error) {

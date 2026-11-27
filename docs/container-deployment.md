@@ -4,7 +4,7 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 ## 正式发布门槛
 
-正式部署只使用已在 GitHub 发布的稳定 Release，版本 tag 采用 `vX.Y.Z`。部署前以 GitHub Release 的发布状态为准。
+`npm run deploy -- vX.Y.Z` 是唯一的常规部署方式，只部署 GitHub 上已发布的稳定 Release。部署前以 GitHub Release 的发布状态为准。手工部署、手工迁移和手工修改正式配置仅作为应急备用，执行前必须经过用户同意。
 
 1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的消息问答和播报验收。
 2. 将通过验收的提交推送到 `main`，在 GitHub 发布一个指向该提交的稳定 Release。
@@ -14,7 +14,7 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 在 Mac 的仓库目录使用 Node.js 24、npm 和 OpenSSH。为 `macmini-2012` 配置 SSH 别名及密钥认证，并先通过可信渠道核验目标机的主机密钥，将它加入本机的 `known_hosts`。部署使用严格主机密钥检查和非交互认证。本机配置必须是当前用户拥有的 `0600` 普通文件，经 SSH 标准输入传送。目标机的现用配置和暂存配置同样必须由部署用户拥有且权限为 `0600`。组或其他用户可写的父目录须设置 sticky 位。
 
-目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。Podman 的默认日志驱动必须支持回读，使用 `journald` 或 `k8s-file`。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。通过一键部署发布的 Release 必须在镜像中包含 `check_settings.ts`，并在 Discord Ready 初始化完成、播报启动后调用 `bot_ready.ts` 的 `logReady()` 输出就绪标记。从共享播报库升级时，先按下文完成一次[迁移](#迁移已有播报库)。
+目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。Podman 的默认日志驱动必须支持回读，使用 `journald` 或 `k8s-file`。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。通过一键部署发布的 Release 必须在镜像中包含 `check_settings.ts`，并在 Discord Ready 初始化完成且至少一个频道的播报库打开后输出就绪标记。从共享播报库升级时，当前版本依赖一次[手工迁移](#迁移已有播报库)。该步骤仅作为应急备用，执行前必须经过用户同意。
 
 ```sh
 npm run deploy -- v1.2.3
@@ -25,7 +25,7 @@ npm run deploy -- --rollback
 
 `--host`、`--remote-dir` 和 `--settings` 的默认值如上。`--dry-run` 会预检、在目标机原生构建候选镜像，并在候选镜像内离线校验暂存配置。配置校验容器禁用宿主日志，临时配置和 worktree 会清除。构建缓存可供后续部署复用。运行中的服务、安装文件和发布指针保持原状。
 
-预检会比对现有 Bot 容器的镜像 ID 与 `:local`，两者不一致时会在切换前中止。如果 `:local` 已被删除，部署会按容器实际使用的 ID 保留旧镜像，供回滚时恢复 `:local`。正式切换会停止 Bot，复制整个状态目录，再替换配置、单元和转发脚本，更新 `:local` 镜像标签并启动服务。切换前会同时预留备份和恢复空间，每份副本按状态目录大小加 16 MiB 计算。同一文件系统需容纳两份，分开的文件系统各预留一份。手工回滚的恢复余量按当前状态和要恢复的备份中较大者计算。恢复复制开始前会再次检查一份副本所需的空间。健康检查读取本次启动的容器日志，以独立一行 `discord-project-bot ready` 或旧版 `已在服务器 … 注册 /ask，播报及问答频道为 …` 判定就绪。旧日志兼容仍含配置校验入口的早期 Release，以及回滚后的旧版本。Bot 和出口服务均须保持 active，且 Bot 的 systemd 启动 ID 保持一致、自动重启计数为零。启动后的健康检查窗口约为两分钟，就绪后还会在窗口内连续观察至少十秒。无法读取日志时立即报错。可以读取日志时，就绪标记仍需在观察窗口内出现。
+预检会比对现有 Bot 容器的镜像 ID 与 `:local`，两者不一致时会在切换前中止。如果 `:local` 已被删除，部署会按容器实际使用的 ID 保留旧镜像，供回滚时恢复 `:local`。正式切换会停止 Bot，复制整个状态目录，再替换配置、单元和转发脚本，更新 `:local` 镜像标签并启动服务。切换前会同时预留备份和恢复空间，每份副本按状态目录大小加 16 MiB 计算。同一文件系统需容纳两份，分开的文件系统各预留一份。手工回滚的恢复余量按当前状态和要恢复的备份中较大者计算。恢复复制开始前会再次检查一份副本所需的空间。健康检查读取本次启动的容器日志，在看到完整一行 `discord-project-bot ready` 或旧版就绪日志时判定就绪。旧日志兼容仍含配置校验入口的早期 Release，以及回滚后的旧版本。Bot 和出口服务均须保持 active，且 Bot 的 systemd 启动 ID 保持一致、自动重启计数为零。启动后的健康检查窗口约为两分钟，就绪后还会在窗口内连续观察至少十秒。无法读取日志时立即报错。可以读取日志时，就绪标记仍需在观察窗口内出现。
 
 发布记录和备份保存在目标机的 `~/.local/share/discord-bot-releases/`（`0700`）。`active` 文件中的 `current` 和 `previous` 两行分别指向当前记录和上一次切换前的记录。后者的 `state/` 保存停机时复制的整个状态目录，包括存在的 `.sqlite3`、`-wal` 和 `-shm` 文件。`--rollback` 会还原上一套文件、镜像和状态，并把撤下的一套保存为新的 `previous`。切换失败会恢复切换前的状态。恢复数据库会丢弃备份之后的写入，失败窗口内已发出的播报可能重发。全新安装失败时会清除本次的启动文件、`:local` 标签以及新建的状态，并让服务保持停止。首次在已有手工部署上运行时会备份正在使用的版本。
 
@@ -34,6 +34,8 @@ npm run deploy -- --rollback
 发布记录包含历史配置和凭据。需要释放空间时，在目标机获取发布目录 `.lock` 的排他锁，按 `recorded-at` 保留最近五份记录，并保留 `active` 引用的记录及仍需用于故障恢复的记录。再删除其余记录目录和对应的 `localhost/discord-project-bot:record-<目录名>` 镜像标签。记录标签可保护镜像免于默认的悬空镜像清理，`podman image prune --all` 仍可删除当前没有容器使用的回滚镜像。
 
 ## 安装与启动（手工备用方案）
+
+手工部署仅作为应急备用，执行前必须经过用户同意。
 
 需要支持 Quadlet 的 rootless Podman、GitHub CLI、宿主机 `/usr/bin/node`、Magpie 和本机代理。镜像使用 Node.js 24。只在构建时使用宿主机网络访问依赖，服务运行时使用 `Network=none`。在目标主机的仓库根目录维护正式环境的 `./settings.json`，文件权限为 `0600`。将下面的版本号替换为要部署的 Release，并在同一个 Bash 脚本或子 shell 中运行。 [配置格式](../README.md#开发运行)
 
@@ -81,9 +83,13 @@ Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，�
 
 ### 迁移已有播报库
 
-已经按频道存库的部署可直接沿用原文件。Bot 启动时会自动创建汇总窗口和事件表。
+手工迁移仅作为应急备用，执行前必须经过用户同意。
 
-首次从共享播报库切换到按频道存库时，在完成 Release 检查、构建和预热后，按下面的步骤迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。
+已经按频道存库的部署可直接沿用原文件。Bot 启动时会自动创建汇总窗口和事件表。全新部署直接进入启动步骤。
+
+首次从共享播报库切换到按频道存库时，按下面的步骤迁移一次。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。
+
+手工迁移会停掉旧 Bot。运行一键部署前，必须重新启动旧 Bot 并确认它已就绪。如果部署开始前旧 Bot 处于停止状态，部署失败回滚后它仍会保持停止。后续加入的自动迁移会在一键部署内部完成，停机与恢复均由该流程管理。
 
 ```bash
 (
@@ -109,6 +115,8 @@ Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，�
 
 ### 启动正式服务
 
+手工部署仅作为应急备用，执行前必须经过用户同意。
+
 如果该 Release 更新了出口服务或转发脚本，先运行 `systemctl --user restart discord-bot-egress.service`。然后启动或重启 Bot，并查看日志。
 
 ```sh
@@ -116,7 +124,9 @@ systemctl --user restart discord-bot.service
 journalctl --user -u discord-bot.service -f
 ```
 
-Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需登录即可启动，需要该用户的 systemd linger，以及 Magpie 和代理也随主机启动。已部署的正式版本可以单独更新运行配置，从仓库根目录运行 `install -m 0600 ./settings.json ~/.config/discord-bot/settings.json`，再重启 Bot。此操作沿用当前正式版本的镜像。
+Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需登录即可启动，需要该用户的 systemd linger，以及 Magpie 和代理也随主机启动。
+
+手工修改正式配置仅作为应急备用，执行前必须经过用户同意。从仓库根目录运行 `install -m 0600 ./settings.json ~/.config/discord-bot/settings.json`，再重启 Bot。此操作沿用当前正式版本的镜像。
 
 ### 关闭与播报重试
 
