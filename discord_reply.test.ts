@@ -247,28 +247,28 @@ function codeMembership(content: string) {
 
 const omissionNotice = "（回答过长，剩余内容已省略）";
 
-function assertSplitMembership(original: string, location: string) {
-  const expected = codeMembership(original);
-  assert.ok(expected.includes(0) && expected.includes(1), location);
-  const parts = discordReplyParts(original);
+function assertSplitMembership(original: string, location: string, parts = discordReplyParts(original), preserveFences = true) {
+  const expected = preserveFences ? codeMembership(original) : undefined;
+  if (expected) assert.ok(expected.includes(0) && expected.includes(1), location);
   assert.ok(parts.length <= 8, location);
   let offset = 0;
   for (const { prefix, source, suffix } of parts) {
     const part = prefix + source + suffix;
     const partLocation = `${location}, offset ${offset}`;
-    assert.ok(source.length && part.trim().length && part.length <= 1900, partLocation);
+    assert.ok((source.length || part === omissionNotice) && part.trim().length && part.length <= 1900, partLocation);
     assert.ok(source.isWellFormed() && part.isWellFormed(), partLocation);
     assert.equal(source, original.slice(offset, offset + source.length), partLocation);
     assert.ok(!(source.endsWith("\r") && original[offset + source.length] === "\n"), partLocation);
-    const actual = codeMembership(part).subarray(prefix.length, prefix.length + source.length);
-    assert.equal(actual.compare(expected, offset, offset + source.length), 0, partLocation);
+    if (expected) {
+      const actual = codeMembership(part).subarray(prefix.length, prefix.length + source.length);
+      assert.equal(actual.compare(expected, offset, offset + source.length), 0, partLocation);
+    }
     offset += source.length;
   }
   if (offset < original.length) {
-    assert.equal(parts.length, 8, location);
     const last = parts.at(-1)!;
     const rendered = last.prefix + last.source + last.suffix;
-    assert.ok(rendered.endsWith(`\n${omissionNotice}`), location);
+    assert.ok(rendered === omissionNotice || rendered.endsWith(`\n${omissionNotice}`), location);
     assert.equal(codeMembership(rendered).at(-1), 0, location);
   } else {
     assert.ok(!parts.at(-1)?.suffix.endsWith(omissionNotice), location);
@@ -288,6 +288,40 @@ test("splits a 2122-character answer with a pathological marker run into plain p
     assert.ok(parts.every((part) => part.length <= 1900));
   }
   assert.equal(debug.mock.callCount(), 2);
+});
+
+test("moves plain fallback boundaries to carry whitespace in sendable parts", ({ mock }) => {
+  const debug = mock.method(console, "debug", () => {});
+  const marker = "`".repeat(3);
+  const original = `${marker}ts\nx${"`".repeat(2100)}\n${" ".repeat(3700)}\ncode\n${marker}\nprose`;
+  const parts = splitDiscordReply(original);
+  assert.equal(parts.join(""), original);
+  assert.ok(parts.length <= 4 && parts.every((part) => part.trim() && part.length <= 1900));
+  assert.equal(debug.mock.callCount(), 1);
+});
+
+test("truncates explicitly when an overlong marker run is followed by unsendable whitespace", ({ mock }) => {
+  const debug = mock.method(console, "debug", () => {});
+  for (const character of ["`", "~"]) {
+    const marker = character.repeat(3);
+    const original = `${marker}ts\nx${character.repeat(2100)}\n${" ".repeat(4000)}\ncode\n${marker}\nprose`;
+    assert.equal(original.length, 6123);
+    assertSplitMembership(original, `unsendable whitespace after ${marker}`);
+    assert.ok(splitDiscordReply(original).at(-1)?.endsWith(`\n${omissionNotice}`));
+  }
+  assert.equal(debug.mock.callCount(), 0);
+});
+
+test("accounts for whitespace-only chunks outside fenced code", () => {
+  const before = "x".repeat(1200);
+  const original = `${before}${" ".repeat(4000)}code`;
+  const parts = splitDiscordReply(original);
+  assert.ok(parts.every((part) => part.trim() && part.length <= 1900));
+  const last = parts.at(-1)!;
+  assert.ok(last === omissionNotice || last.endsWith(`\n${omissionNotice}`));
+  const retained = discordReplyParts(original).map(({ source }) => source).join("");
+  assert.ok(retained.length > 0 && retained.length < original.length && original.startsWith(retained));
+  assert.deepEqual(splitDiscordReply("  \r\n"), [omissionNotice]);
 });
 
 test("keeps surrogate pairs and CRLF in the plain fallback", ({ mock }) => {
@@ -336,14 +370,15 @@ test("keeps the notice outside code when a CRLF would make plain fallback exceed
   assertSplitMembership(original, "CRLF at the raw part limit");
 });
 
-test("preserves fenced code membership in 10,000 seeded replies", () => {
+test("preserves source coverage and fenced code membership in 10,000 seeded replies", ({ mock }) => {
+  const debug = mock.method(console, "debug", () => {});
   const seed = 0x73a4f204;
   let state = seed;
   function random(limit: number) {
     state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
     return Math.floor(state / 0x1_0000_0000 * limit);
   }
-  function block(character: string, language: string, newline: string, compact: boolean, closed = true) {
+  function block(character: string, language: string, newline: string, compact: boolean, closed: boolean, whitespace = "") {
     const width = 3 + random(10);
     const marker = character.repeat(width);
     const literalMarker = character.repeat(width + random(4));
@@ -357,10 +392,12 @@ test("preserves fenced code membership in 10,000 seeded replies", () => {
     const longLine = `${"y".repeat(1900 + random(1000))}😀`;
     const closer = `${indent}${character.repeat(width + random(3))}`;
     const lines = [opener, nearLimit, falseCloser, markerAtEnd, longFalseCloser, longLine];
+    if (whitespace) lines.push(whitespace);
     if (closed) lines.push(closer);
     return [...lines, ""].join(newline);
   }
 
+  let omissions = 0;
   for (let sample = 0; sample < 10_000; sample++) {
     const first = random(2) ? "`" : "~";
     const second = first === "`" ? "~" : "`";
@@ -368,13 +405,22 @@ test("preserves fenced code membership in 10,000 seeded replies", () => {
     const language = ["ts", "javascript", "python", "c++"][random(4)];
     const closed = random(4) !== 0;
     const compact = random(2) === 0;
-    const original = `${prose}${block(first, language, "\r\n", compact)}\r\nprose 😀\n${block(second, "", "\n", compact, closed)}after 😀`;
-    assertSplitMembership(original, `seed ${seed}, sample ${sample}`);
+    const whitespace = (random(2) ? " " : "\t").repeat(1800 + random(2600));
+    const inside = random(2) === 0;
+    const firstBlock = block(first, language, "\r\n", compact, true, inside ? whitespace : "");
+    const gap = inside ? "\r\n" : `${whitespace}\r\n`;
+    const original = `${prose}${firstBlock}${gap}prose 😀\n${block(second, "", "\n", compact, closed)}after 😀`;
+    const previousFallbacks = debug.mock.callCount();
+    const parts = discordReplyParts(original);
+    const preservedFences = debug.mock.callCount() === previousFallbacks;
+    if (parts.at(-1)?.suffix.endsWith(omissionNotice)) omissions++;
+    assertSplitMembership(original, `seed ${seed}, sample ${sample}`, parts, preservedFences);
   }
+  assert.ok(omissions > 0 && omissions < 10_000);
 });
 
 test("short answers are preserved verbatim even with a dangling code fence", () => {
-  for (const content of ["~~~typescript\ncode  ", "```js\r\ncode\r\n```\r\n", 'const marker = "```";', "  \n"]) {
+  for (const content of ["~~~typescript\ncode  ", "```js\r\ncode\r\n```\r\n", 'const marker = "```";']) {
     assert.deepEqual(splitDiscordReply(content), [content]);
   }
 });
