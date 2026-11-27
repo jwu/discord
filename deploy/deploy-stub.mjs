@@ -189,11 +189,10 @@ switch (command) {
         const stage = join(mounted, "..");
         write("validation-umask", process.umask().toString(8).padStart(3, "0"));
         write("validation-modes", [stage, mounted, join(stage, "validation.log")].map(path => (statSync(path).mode & 0o777).toString(8)).join(" "));
-        if (read("fail-validation")) {
+        const failure = read("fail-validation");
+        if (failure) {
           output("private-output-marker https://fake-log.invalid/app/private-url-path");
-          console.error("Error [ERR_INVALID_PACKAGE_CONFIG]: EACCES: Permission denied, open '/app/package.json'");
-          console.error("OPENAI_API_KEY=ghp_fake_validation_token /state/ghp_fake_validation_token hidden-diagnostic-details");
-          console.error("DISCORD_MODEL_PROVIDER 必须是有效的配置键");
+          console.error(failure);
           process.exitCode = 1;
           break;
         }

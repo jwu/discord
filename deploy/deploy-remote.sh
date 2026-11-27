@@ -194,28 +194,65 @@ read_pointers() {
 
 summarize_validation_failure() {
   node --input-type=commonjs - "$1" 2>/dev/null <<'NODE'
-const { readFileSync } = require("node:fs");
-const keys = new Set([
+const { closeSync, fstatSync, openSync, readSync } = require("node:fs");
+const scanLimit = 256 * 1024;
+const itemLimit = 20;
+const literals = [
+  "ERR_INVALID_PACKAGE_CONFIG", "ERR_MODULE_NOT_FOUND", "ERR_UNKNOWN_FILE_EXTENSION", "ERR_REQUIRE_ESM",
+  "ERR_INVALID_URL", "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX",
+  "EACCES", "EPERM", "ENOENT", "EISDIR", "ENOTDIR", "EROFS", "ENOSPC",
+  "Permission denied", "Cannot find module", "SyntaxError", "TypeError",
+  "Operation not permitted", "No such file or directory", "Read-only file system",
+  // Keys named by check_settings.ts or readBotModelSettings().
   "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "DISCORD_CHANNEL_REPOS", "STATE_PATH", "DISCORD_ASK_STATE_PATH",
   "POLL_INTERVAL_SECONDS", "ANNOUNCEMENT_MAX_AGE_MINUTES", "DISCORD_MODEL_PROVIDER", "DISCORD_ASK_MODEL",
   "DISCORD_ANNOUNCE_MODEL", "DISCORD_DIGEST_MODEL", "OPENAI_API_KEY", "MAGPIE_BASE_URL",
-]);
-const codes = /^(?:ERR_[A-Z_]+|EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EROFS|EIO|ENOSPC|EINVAL|ELOOP|EMFILE|ENFILE)$/;
-const paths = /^\/(?:app|run\/discord-bot|state)\/(?:[A-Za-z0-9_.@-]{1,64}\/)*[A-Za-z0-9_.@-]{0,64}$/;
-const credential = /(?:gh[pousr]_|github_pat_|sk-|mfa\.|[\w-]{20,}\.[\w-]{6,}\.[\w-]{20,})/i;
-const phrases = ["Permission denied", "Operation not permitted", "No such file or directory", "Read-only file system"];
-const diagnostics = new Set();
-const log = readFileSync(process.argv[2], "utf8");
-for (const phrase of phrases) if (log.includes(phrase)) diagnostics.add(phrase);
-// Match whole tokens so a path inside a URL or credential field cannot be extracted.
-for (const token of log.split(/\s+/)) {
-  const field = token.replace(/^[\[('"`]+|[\])'"`.,;:]+$/g, "");
-  if (codes.test(field) || keys.has(field)) diagnostics.add(field);
-  const path = field.replace(/:\d+(?::\d+)?$/, "");
-  if (paths.test(path) && !credential.test(path) && !path.split("/").includes("..")) diagnostics.add(path);
-  if (diagnostics.size >= 20) break;
+];
+const files = [
+  "/app/package.json", "/app/package-lock.json", "/app/check_settings.ts", "/app/project_prompts.ts",
+  "/app/prompts/ask.md", "/app/prompts/announce.md", "/app/prompts/digest.md", "/run/discord-bot/settings.json",
+];
+const directories = [
+  ["/app/", "（涉及 /app 下其他文件）"],
+  ["/run/discord-bot/", "（涉及 /run/discord-bot 下其他文件）"],
+  ["/state/", "（涉及 /state 下其他文件）"],
+];
+const buffer = Buffer.alloc(scanLimit);
+const fd = openSync(process.argv[2], "r");
+let length = 0;
+let truncated;
+try {
+  while (length < scanLimit) {
+    const bytes = readSync(fd, buffer, length, scanLimit - length, null);
+    if (bytes === 0) break;
+    length += bytes;
+  }
+  truncated = fstatSync(fd).size > length;
+} finally {
+  closeSync(fd);
 }
-if (diagnostics.size) console.log(`候选镜像校验诊断：${[...diagnostics].join("、")}`);
+let log = buffer.toString("utf8", 0, length).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+// Do not treat the end of a truncated token as a token boundary.
+if (truncated) {
+  let end = log.length;
+  while (end > 0 && !/\s/u.test(log[end - 1])) end--;
+  log = log.slice(0, end);
+}
+const diagnostics = new Set();
+for (const literal of literals) {
+  const escaped = literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "u").test(log)) diagnostics.add(literal);
+}
+// Only emit constants. Unknown path tokens provide directory context without their filenames.
+for (const token of log.matchAll(/\S+/g)) {
+  const path = token[0].replace(/^[\[('"`]+/, "");
+  const directory = directories.find(([prefix]) => path.startsWith(prefix) && path.length > prefix.length);
+  if (!directory) continue;
+  const file = files.find((known) => path.startsWith(known) && /^(?::\d{1,10}(?::\d{1,10})?)?[\])'"`,.;:]{0,3}$/.test(path.slice(known.length)));
+  diagnostics.add(file ?? directory[1]);
+}
+if (diagnostics.size) console.log(`候选镜像校验诊断：${[...diagnostics].slice(0, itemLimit).join("、")}`);
+else console.log("校验失败，未匹配到已知诊断，原始日志已在退出时删除");
 NODE
 }
 

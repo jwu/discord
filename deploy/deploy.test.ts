@@ -915,16 +915,53 @@ test("dry run and validation failure never stop the Bot or publish a release rec
 
 test("checkout mode is scoped and candidate validation only reports allowlisted diagnostics", async (context) => {
   const env = fixture(context);
-  env.mark("fail-validation", "yes");
+  const longPath = `/app/${"x/".repeat(6396)}longtail`;
+  assert.equal(longPath.length, 12_805);
+  env.mark("fail-validation", [
+    "ERR_INVALID_PACKAGE_CONFIG /app/package.json Permission denied",
+    "EACCES DISCORD_MODEL_PROVIDER",
+    "OPENAI_API_KEY=ghp_fake_validation_token /state/ghp_fake_validation_token hidden-diagnostic-details",
+    "/app/LocalFixtureCredential42 ERR_LOCAL_FIXTURE_SECRET",
+    longPath,
+  ].join("\n"));
   const result = await env.run("dry-run");
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.equal(env.read("checkout-umask"), "022");
   assert.equal(env.read("validation-umask"), "077");
   assert.equal(env.read("validation-modes"), "700 600 600");
-  assert.match(result.stderr, /候选镜像校验诊断：Permission denied、ERR_INVALID_PACKAGE_CONFIG、EACCES、\/app\/package\.json、DISCORD_MODEL_PROVIDER\n候选镜像配置校验失败/);
-  assert.doesNotMatch(result.stdout + result.stderr, /private-output-marker|fake-log\.invalid|private-url-path|ghp_fake_validation_token|hidden-diagnostic-details/);
+  const diagnostic = result.stderr.match(/^候选镜像校验诊断：(.+)$/m)?.[1];
+  assert.deepEqual(diagnostic?.split("、").sort(), [
+    "ERR_INVALID_PACKAGE_CONFIG", "EACCES", "Permission denied", "OPENAI_API_KEY", "DISCORD_MODEL_PROVIDER",
+    "/app/package.json", "（涉及 /app 下其他文件）", "（涉及 /state 下其他文件）",
+  ].sort());
+  assert.match(result.stderr, /候选镜像配置校验失败/);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-output-marker|fake-log\.invalid|private-url-path|ghp_fake_validation_token|hidden-diagnostic-details|LocalFixtureCredential42|ERR_LOCAL_FIXTURE_SECRET|longtail|(?:x\/){12}/);
   assert.equal(env.read("transitions"), "");
   assert.equal(env.read("local-id"), oldId);
+  assert.deepEqual(readdirSync(env.releases), [".lock"]);
+});
+
+test("candidate validation scans a bounded prefix and strips ANSI from a long log line", { timeout: 60_000 }, async (context) => {
+  const env = fixture(context);
+  const colored = "\x1b[31mERR_INVALID_PACKAGE_CONFIG\x1b[0m \x1b[1m/app/package.json\x1b[0m Permission \x1b[33mdenied\x1b[0m";
+  const oversized = `${colored} ${colored} ${"private-long-line".repeat(80_000)}\nENOSPC`;
+  assert.ok(Buffer.byteLength(oversized) > 1024 * 1024);
+  env.mark("fail-validation", oversized);
+  const result = await env.run("dry-run");
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /^候选镜像校验诊断：ERR_INVALID_PACKAGE_CONFIG、Permission denied、\/app\/package\.json$/m);
+  assert.ok(!result.stderr.includes("\x1b"));
+  assert.doesNotMatch(result.stdout + result.stderr, /private-long-line|ENOSPC/);
+  assert.deepEqual(readdirSync(env.releases), [".lock"]);
+});
+
+test("candidate validation uses a fixed fallback for unmatched diagnostics", async (context) => {
+  const env = fixture(context);
+  env.mark("fail-validation", "ERR_INVALID_URL_SUFFIX xSyntaxError ZSTATE_PATH0 file:///app/package.json");
+  const result = await env.run("dry-run");
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /校验失败，未匹配到已知诊断，原始日志已在退出时删除/);
+  assert.doesNotMatch(result.stderr, /候选镜像校验诊断|ERR_INVALID_URL|SyntaxError|STATE_PATH|\/app\/package\.json/);
   assert.deepEqual(readdirSync(env.releases), [".lock"]);
 });
 
