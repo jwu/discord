@@ -61,16 +61,46 @@ live_settings_is_private() {
   fi
 }
 
-require_state_space() {
-  local source=$1 destination=$2 size available required
-  size=$(du -sb -- "$source") || fail "无法计算状态目录大小：$source"
+state_copy_bytes() {
+  local size
+  size=$(du -sb -- "$1") || fail "无法计算状态目录大小：$1"
   size=${size%%[[:space:]]*}
+  [[ "$size" =~ ^[0-9]+$ ]] || fail '状态目录大小格式无效'
+  printf '%s\n' "$((10#$size + 16 * 1024 * 1024))"
+}
+
+require_state_space() {
+  local destination=$1 required=$2 available
   available=$(df -B1 --output=avail -- "$destination") || fail "无法查询文件系统可用空间：$destination"
   available=${available##*$'\n'}
   available=${available//[[:space:]]/}
-  [[ "$size" =~ ^[0-9]+$ && "$available" =~ ^[0-9]+$ ]] || fail '文件系统空间统计格式无效'
-  required=$((2 * 10#$size + 16 * 1024 * 1024))
+  [[ "$available" =~ ^[0-9]+$ ]] || fail '文件系统空间统计格式无效'
   (( 10#$available >= required )) || fail "状态复制空间不足：$destination 可用 $available 字节，需要 $required 字节"
+}
+
+require_switch_space() {
+  local backup_dir=$1 restore_source=${2:-} restore_dir=${state_dir%/*}
+  local backup_bytes=0 restore_bytes=0 target_bytes backup_device restore_device
+  if [[ -d "$state_dir" ]]; then
+    backup_bytes=$(state_copy_bytes "$state_dir")
+    restore_bytes=$backup_bytes
+  fi
+  if [[ -d "$restore_source" ]]; then
+    target_bytes=$(state_copy_bytes "$restore_source")
+    if (( target_bytes > restore_bytes )); then restore_bytes=$target_bytes; fi
+  fi
+  if (( backup_bytes == 0 )); then
+    if (( restore_bytes > 0 )); then require_state_space "$restore_dir" "$restore_bytes"; fi
+    return
+  fi
+  backup_device=$(stat -c '%d' -- "$backup_dir") || fail "无法识别备份文件系统：$backup_dir"
+  restore_device=$(stat -c '%d' -- "$restore_dir") || fail "无法识别恢复文件系统：$restore_dir"
+  if [[ "$backup_device" == "$restore_device" ]]; then
+    require_state_space "$backup_dir" "$((backup_bytes + restore_bytes))"
+  else
+    require_state_space "$backup_dir" "$backup_bytes"
+    require_state_space "$restore_dir" "$restore_bytes"
+  fi
 }
 
 preflight() {
@@ -126,7 +156,7 @@ preflight() {
   if [[ -d "$state_dir" ]]; then
     backup_destination=$releases
     if [[ ! -d "$backup_destination" ]]; then backup_destination=${releases%/*}; fi
-    require_state_space "$state_dir" "$backup_destination"
+    require_switch_space "$backup_destination"
   fi
   read_live_image
   [[ -d "$checkout" && $(git -C "$checkout" rev-parse --show-toplevel) == "$(cd "$checkout" && pwd -P)" ]] ||
@@ -288,11 +318,18 @@ apply_files() {
 }
 
 restore_state() {
-  local record=$1 moved=false
+  local record=$1 state_stage=${2:-} moved=false bytes
   if [[ ! -d "$record/state" && ! -d "$state_dir" ]]; then return; fi
-  if [[ -d "$record/state" ]]; then require_state_space "$record/state" "${state_dir%/*}"; fi
-  # Stage on the same filesystem as the live state for directory renames.
-  state_stage=$(mktemp -d "${state_dir%/*}/.discord-state.XXXXXX")
+  if [[ -d "$record/state" ]]; then
+    bytes=$(state_copy_bytes "$record/state")
+    require_state_space "${state_dir%/*}" "$bytes"
+  fi
+  # Keep the displaced directory during manual rollback until the new active record is committed.
+  if [[ -n "$state_stage" ]]; then
+    mkdir -m 0700 -- "$state_stage"
+  else
+    state_stage=$(mktemp -d "${state_dir%/*}/.discord-state.XXXXXX")
+  fi
   if [[ -d "$record/state" ]]; then cp -a -- "$record/state" "$state_stage/restored"; fi
   if [[ -d "$state_dir" ]]; then
     mv -T -- "$state_dir" "$state_stage/displaced"
@@ -302,7 +339,16 @@ restore_state() {
     if "$moved"; then mv -T -- "$state_stage/displaced" "$state_dir"; fi
     fail "无法恢复状态目录，临时副本保留在 $state_stage"
   fi
-  rm -rf -- "$state_stage"
+  if [[ -z ${2:-} ]]; then rm -rf -- "$state_stage"; fi
+}
+
+restore_previous_state() {
+  if [[ "$mode" == rollback && -d "$manual_state_stage/displaced" ]]; then
+    if [[ -d "$state_dir" ]]; then mv -T -- "$state_dir" "$manual_state_stage/interrupted"; fi
+    mv -T -- "$manual_state_stage/displaced" "$state_dir"
+  elif [[ "$mode" != rollback || ! -d "$before/state" || ! -d "$state_dir" ]]; then
+    restore_state "$before"
+  fi
 }
 
 reset_start_limit() {
@@ -342,7 +388,7 @@ recover() {
   stop_unit "$bot"
   if "$installing"; then
     if "$egress_changed"; then stop_unit "$egress"; fi
-    restore_state "$before"
+    restore_previous_state
     apply_files "$before"
   fi
   if [[ -n "$live_id" ]]; then
@@ -380,26 +426,35 @@ cleanup() {
   exec 8<&-
   if ((status != 0)); then status=1; fi
   remove_install_temps
-  if "$switching" && ! grep -Fx "current ${candidate##*/}" "$releases/active" >/dev/null 2>&1; then
-    printf '切换或健康检查失败，开始恢复原部署。\n' >&2
-    local recovery_log=$before/recovery.log
-    # Open the log separately so an open failure cannot skip recovery.
-    if [[ ! -L "$recovery_log" && ( ! -e "$recovery_log" || -f "$recovery_log" ) ]] && { exec 7> "$recovery_log"; } 2>/dev/null; then
-      (set -e; recover) >&7 2>&1
-      recovery_status=$?
-      exec 7>&-
-      cat "$recovery_log"
+  if ((status != 0)) && "$switching"; then
+    if grep -Fx "current ${candidate##*/}" "$releases/active" >/dev/null 2>&1; then
+      printf '发布指针已经提交，部署已生效。\n' >&2
+      status=0
     else
-      printf '无法写入恢复日志，继续回滚。\n' >&2
-      (exec 1>&2 || true; set -e; recover)
-      recovery_status=$?
+      printf '切换或健康检查失败，开始恢复原部署。\n' >&2
+      local recovery_log=$before/recovery.log
+      # Open the log separately so an open failure cannot skip recovery.
+      if [[ ! -L "$recovery_log" && ( ! -e "$recovery_log" || -f "$recovery_log" ) ]] && { exec 7> "$recovery_log"; } 2>/dev/null; then
+        (set -e; recover) >&7 2>&1
+        recovery_status=$?
+        exec 7>&-
+        cat "$recovery_log"
+      else
+        printf '无法写入恢复日志，继续回滚。\n' >&2
+        (exec 1>&2 || true; set -e; recover)
+        recovery_status=$?
+      fi
+      if ((recovery_status == 0)); then
+        status=2
+      else
+        printf '原部署恢复或健康检查失败。保留恢复记录：%s\n' "$before" >&2
+        if [[ -d ${manual_state_stage:-} ]]; then printf '保留手工回滚的状态暂存：%s\n' "$manual_state_stage" >&2; fi
+        status=3
+      fi
     fi
-    if ((recovery_status == 0)); then
-      status=2
-    else
-      printf '原部署恢复或健康检查失败。保留恢复记录：%s\n' "$before" >&2
-      status=3
-    fi
+  fi
+  if ((status == 0 || status == 2)) && [[ -n ${manual_state_stage:-} ]]; then
+    rm -rf -- "$manual_state_stage"
   fi
   remove_install_temps
   if [[ -n ${pointers:-} ]]; then rm -f -- "$pointers"; fi
@@ -438,7 +493,8 @@ if [[ "$mode" == rollback ]]; then
   [[ "$previous_name" != - ]] || fail '没有可手动恢复的上一套部署'
   target=$releases/$previous_name
   complete_record "$target" || fail '上一套发布记录不完整'
-  if [[ -d "$target/state" ]]; then require_state_space "$target/state" "${state_dir%/*}"; fi
+  require_switch_space "$releases" "$target/state"
+  manual_state_stage=${state_dir%/*}/.discord-state.${stage##*.}
   tag=$(< "$target/tag")
   candidate_id=$(< "$target/image-id")
   podman image exists "$candidate_id" || fail '上一套部署的镜像不可用'
@@ -476,12 +532,14 @@ fi
 switching=true
 stop_unit "$bot"
 check_state
-if [[ -d "$state_dir" ]]; then
-  require_state_space "$state_dir" "$before"
-  cp -a -- "$state_dir" "$before/state"
+if [[ "$mode" == rollback ]]; then
+  require_switch_space "$before" "$target/state"
+else
+  require_switch_space "$before"
 fi
+if [[ -d "$state_dir" ]]; then cp -a -- "$state_dir" "$before/state"; fi
 installing=true
-if [[ "$mode" == rollback ]]; then restore_state "$target"; fi
+if [[ "$mode" == rollback ]]; then restore_state "$target" "$manual_state_stage"; fi
 if [[ ! -d "$state_dir" ]]; then mkdir -p -m 0700 -- "$state_dir"; fi
 apply_files "$candidate"
 podman tag "$candidate_id" "$image:local"
@@ -496,5 +554,4 @@ if [[ "$mode" == deploy ]]; then podman tag "$candidate_id" "$image:$tag"; fi
 pointers=$stage/active
 printf 'current %s\nprevious %s\n' "${candidate##*/}" "$next_previous" > "$pointers"
 mv -Tf -- "$pointers" "$releases/active"
-switching=false
 printf '%s 已生效并通过健康检查。发布记录：%s\n' "$tag" "$candidate"

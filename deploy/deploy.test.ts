@@ -310,11 +310,32 @@ test("disk checks reject low space before downtime and recheck before copying st
   env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
 });
 
+test("automatic rollback fits after backup at the exact disk-space preflight threshold", async (context) => {
+  await Promise.all([false, true].map(async (separate) => {
+    const env = fixture(context);
+    if (separate) {
+      mkdirSync(env.releases, { mode: 0o700 });
+      env.mark("separate-backup-volume", "yes");
+    }
+    env.mark("tight-disk", "yes");
+    env.mark("state-bytes", String(32 * 1024 * 1024));
+    env.mark("unhealthy", candidateId);
+    const result = await env.run();
+    assert.equal(result.status, 2, result.stdout + result.stderr);
+    assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+    assert.equal(env.read("container-image"), oldId);
+    assert.equal(env.read("local-id"), oldId);
+    for (const file of env.files) assert.equal(readFileSync(file, "utf8"), `old ${file.split("/").at(-1)}`);
+    env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
+  }));
+});
+
 test("a low-space restore is refused before manual rollback stops the current service", async (context) => {
   const env = fixture(context);
   const deploy = await env.run();
   assert.equal(deploy.status, 0, deploy.stdout + deploy.stderr);
   const transitions = env.read("transitions");
+  env.mark("separate-backup-volume", "yes");
   env.mark("low-restore-disk", "yes");
   const result = await env.run("rollback");
   assert.equal(result.status, 1, result.stdout + result.stderr);
@@ -451,6 +472,43 @@ test("failed pointer rename rolls back a healthy candidate without publishing it
   assert.equal(readFileSync(join(env.releases, "active"), "utf8"), oldPointers);
   assert.ok(!readdirSync(env.releases).some((name) => name.startsWith(".stage.")));
   for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
+});
+
+test("TERM after active is renamed reports a successful deployment", async (context) => {
+  const env = fixture(context);
+  env.mark("term-after-pointers", "yes");
+  const result = await env.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /收到 TERM.*中断/);
+  assert.match(result.stderr, /发布指针已经提交/);
+  assert.match(env.pointer("current"), /^v1\.2\.3-/);
+  assert.equal(env.read("local-id"), candidateId);
+  assert.equal(env.read("container-image"), candidateId);
+  assert.doesNotMatch(result.stderr, /开始恢复原部署/);
+});
+
+test("TERM after displacing manual rollback state restores it and cleans the stage only after recovery succeeds", async (context) => {
+  await Promise.all([false, true].map(async (failRecovery) => {
+    const env = fixture(context);
+    const deploy = await env.run();
+    assert.equal(deploy.status, 0, deploy.stdout + deploy.stderr);
+    const pointers = readFileSync(join(env.releases, "active"), "utf8");
+    env.database.forEach((path, index) => writeFileSync(path, `current data ${index}`));
+    env.mark("term-after-displaced", "yes");
+    if (failRecovery) env.mark("fail-logs", candidateId);
+    const result = await env.run("rollback");
+    assert.equal(result.status, failRecovery ? 3 : 2, result.stdout + result.stderr);
+    assert.match(result.stderr, /收到 TERM.*中断/);
+    const displaced = env.read("displaced-path");
+    assert.ok(displaced);
+    assert.equal(env.read("restored-displaced"), "yes");
+    assert.equal(existsSync(dirname(displaced)), failRecovery);
+    if (failRecovery) assert.match(result.stderr, /保留手工回滚的状态暂存/);
+    assert.equal(readFileSync(join(env.releases, "active"), "utf8"), pointers);
+    assert.equal(env.read("local-id"), candidateId);
+    assert.equal(env.read("container-image"), candidateId);
+    env.database.forEach((path, index) => assert.equal(readFileSync(path, "utf8"), `current data ${index}`));
+  }));
 });
 
 test("HUP clears staged settings before the switch, and INT and TERM roll back during the switch", async (context) => {

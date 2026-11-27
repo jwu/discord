@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { logReady } from "../bot_ready.ts";
@@ -25,18 +25,33 @@ switch (command) {
   case "uname": output(args[0] === "-s" ? "Linux" : "x86_64"); break;
   case "id": output(process.getuid() || 1000); break;
   case "stat": {
-    const stat = statSync(args.at(-1));
+    const path = args.at(-1);
+    if (args[1] === "%d") {
+      const backupVolume = read("separate-backup-volume") && (path === releases || path.startsWith(`${releases}/`));
+      output(backupVolume ? "2" : "1");
+      break;
+    }
+    const stat = statSync(path);
     const mode = (stat.mode & 0o7777).toString(8);
     const owner = args.at(-1).endsWith("/settings.json") && read("foreign-settings-owner") ? 65534 : stat.uid || 1000;
     output(args[1] === "%a" ? mode : `${owner}:${mode}`);
     break;
   }
-  case "du": output(`1024\t${args.at(-1)}`); break;
+  case "du": output(`${read("state-bytes") || 1024}\t${args.at(-1)}`); break;
   case "df": {
     const destination = args.at(-1);
     const low = read("low-disk") || (read("low-backup-disk") && destination.startsWith(`${releases}/`)) ||
       (read("low-restore-disk") && destination === join(state, ".."));
-    output(`Avail\n${low ? "1024" : "50000000"}`);
+    let free = low ? 1024 : 50000000;
+    if (read("tight-disk")) {
+      const size = Number(read("state-bytes"));
+      const bytesPerCopy = size + 16 * 1024 * 1024;
+      const copied = existsSync(releases) && readdirSync(releases).some((name) => existsSync(join(releases, name, "state")));
+      const shared = !read("separate-backup-volume");
+      const backupVolume = destination === releases || destination.startsWith(`${releases}/`);
+      free = (shared ? 2 * bytesPerCopy : bytesPerCopy) - (copied && (shared || backupVolume) ? size : 0);
+    }
+    output(`Avail\n${free}`);
     break;
   }
   case "mv": {
@@ -51,6 +66,15 @@ switch (command) {
       while (read("hold-settings-rename")) await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const result = spawnSync("/bin/mv", args.map((arg) => arg === "-Tf" ? "-f" : arg).filter((arg) => arg !== "-T"), { stdio: "inherit" });
+    if (result.status === 0) {
+      if (read("term-after-pointers") && args.at(-1) === join(releases, "active")) process.kill(process.ppid, "SIGTERM");
+      if (read("term-after-displaced") && args.at(-1).endsWith("/displaced")) {
+        remove("term-after-displaced");
+        write("displaced-path", args.at(-1));
+        process.kill(process.ppid, "SIGTERM");
+      }
+      if (args.at(-2).endsWith("/displaced") && args.at(-1) === state) write("restored-displaced", "yes");
+    }
     process.exitCode = result.status ?? 1;
     break;
   }
