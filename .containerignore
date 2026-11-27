@@ -5,6 +5,8 @@
 !bot_models.ts
 !bot_settings.ts
 !discord_bot.ts
+!discord_mention.ts
+!discord_reply.ts
 !project_agent.ts
 !project_channels.ts
 !project_feed.ts

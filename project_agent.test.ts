@@ -61,34 +61,32 @@ test("Magpie uses its local chat endpoint and verifies the requested model witho
   assert.equal(hiddenLuna.models.getModel("magpie", "codex/gpt-6-luna")?.api, "openai-completions");
 });
 
-test("conversations survive restart, deduplicate requests, and keep users separate", async () => {
+test("message requests deduplicate across restart and keep messages and users separate", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-ask-"));
   const statePath = join(directory, "agent.sqlite3");
   const request = {
-    sessionKey: "guild:channel:user",
-    requestId: "interaction-1",
+    sessionKey: "guild:channel:user:scope:message-1",
+    requestId: "message-1",
     question: "What's new?",
     snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
+    replyHistory: [],
     signal: AbortSignal.timeout(10_000),
   };
   try {
     await withAgent(statePath, [fauxAssistantMessage([fauxText("first answer")])], async (agent) => {
       assert.equal(await agent.ask(request), "first answer");
     });
-    const followUp: FauxResponseFactory = (context) => {
-      assert.equal(context.messages.filter((message) => message.role === "user").length, 2);
-      assert.match(JSON.stringify(context.messages), /first answer/);
-      return fauxAssistantMessage([fauxText("follow-up answer")]);
-    };
-    const newUser: FauxResponseFactory = (context) => {
+    const isolatedAnswer: FauxResponseFactory = (context) => {
       assert.equal(context.messages.filter((message) => message.role === "user").length, 1);
       assert.doesNotMatch(JSON.stringify(context.messages), /first answer/);
-      return fauxAssistantMessage([fauxText("new user answer")]);
+      return fauxAssistantMessage([fauxText("isolated answer")]);
     };
-    await withAgent(statePath, [followUp, newUser], async (agent) => {
+    await withAgent(statePath, [isolatedAnswer, isolatedAnswer], async (agent) => {
       assert.equal(await agent.ask(request), "first answer");
-      assert.equal(await agent.ask({ ...request, requestId: "interaction-2", question: "Any more details?" }), "follow-up answer");
-      assert.equal(await agent.ask({ ...request, sessionKey: "guild:channel:other-user" }), "new user answer");
+      assert.equal(await agent.ask({
+        ...request, sessionKey: "guild:channel:user:scope:message-2", requestId: "message-2", question: "Any more details?",
+      }), "isolated answer");
+      assert.equal(await agent.ask({ ...request, sessionKey: "guild:channel:other-user:scope:message-1" }), "isolated answer");
     });
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -138,7 +136,13 @@ test("the shared agent announces only new events and retries a saved Discord sen
       return fauxAssistantMessage([fauxText("project announcement")]);
     };
     const reply: FauxResponseFactory = (context) => {
-      assert.match(JSON.stringify(context.messages), /What changed/);
+      const input = context.messages.findLast(({ role }) => role === "user")?.content;
+      assert.ok(typeof input === "string");
+      assert.deepEqual(JSON.parse(input), {
+        question: "What changed?",
+        githubSnapshot: snapshot,
+        replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
+      });
       assert.doesNotMatch(JSON.stringify(context.messages), /project announcement/);
       return fauxAssistantMessage([fauxText("project answer")]);
     };
@@ -154,10 +158,11 @@ test("the shared agent announces only new events and retries a saved Discord sen
       try {
         await feed.tick(snapshot, signal);
         assert.equal(await agent.ask({
-          sessionKey: "guild:channel:user",
-          requestId: "ask-1",
+          sessionKey: "guild:channel:user:scope:message-2",
+          requestId: "message-2",
           question: "What changed?",
           snapshot,
+          replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
           signal,
         }), "project answer");
       } finally {

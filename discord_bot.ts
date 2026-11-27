@@ -1,8 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { ConversationBusy } from "@earendil-works/pi-durable";
-import { Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type SendableChannels } from "discord.js";
+import { Client, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
+import { listenForQuestions, removeLegacyAskCommand } from "./discord_mention.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
@@ -38,13 +38,16 @@ async function main() {
   }
   const githubToken = env.GITHUB_TOKEN?.trim();
   const { models, model } = await configureBotModels(env);
+  const statePath = env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3";
   const agent = await openProjectAgent({
     models,
     model,
-    statePath: env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3",
+    statePath: statePath === ":memory:" ? statePath : statePath.replace(/(?:\.sqlite3)?$/, ".messages.sqlite3"),
   });
-  const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
-  const pending = new Set<string>();
+  const client = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    allowedMentions: { parse: [] },
+  });
   const shutdown = new AbortController();
   let pollTask: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
@@ -58,60 +61,17 @@ async function main() {
   }
 
   client.on(Events.Error, (error) => console.error(`Discord 客户端错误 (${error.name})`));
-  client.on(Events.InteractionCreate, (interaction) => {
-    if (!interaction.isChatInputCommand() || interaction.commandName !== "ask" || interaction.guildId !== guildId) return;
-    void replyToQuestion(interaction).catch((error: unknown) => console.error(`Discord 回复失败 (${errorName(error)})`));
+  const finishQuestions = listenForQuestions(client, {
+    guildId,
+    subscriptions,
+    shutdown: shutdown.signal,
+    fetchActivity,
+    ask: agent.ask,
+    onError: (error) => console.error(`项目问答失败 (${errorName(error)})`),
   });
-
-  async function replyToQuestion(interaction: ChatInputCommandInteraction) {
-    const subscription = subscriptions.get(interaction.channelId);
-    if (!subscription) {
-      await interaction.reply({ content: "请在配置的项目频道使用 /ask。", flags: MessageFlags.Ephemeral });
-      return;
-    }
-    const question = interaction.options.getString("question", true).trim();
-    if (!question) {
-      await interaction.reply({ content: "请输入你想问的项目动态。", flags: MessageFlags.Ephemeral });
-      return;
-    }
-    const sessionKey = `${guildId}:${interaction.channelId}:${interaction.user.id}:${subscription.askScope}`;
-    if (pending.has(sessionKey)) {
-      await interaction.reply({ content: "上一条问题还在处理中，请稍后再问。", flags: MessageFlags.Ephemeral });
-      return;
-    }
-    pending.add(sessionKey);
-    try {
-      await interaction.deferReply();
-      const deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(90_000)]);
-      const snapshot = await fetchActivity(subscription.repos, deadline, 30);
-      let content: string;
-      if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
-        content = "暂时无法获取 GitHub 项目动态，请稍后再试。";
-      } else {
-        try {
-          const answer = await agent.ask({ sessionKey, requestId: interaction.id, question, snapshot, signal: deadline });
-          content = discordText(answer || "暂时无法生成回答，请稍后再试。");
-        } catch (error) {
-          if (deadline.aborted || error instanceof ConversationBusy) {
-            content = "这次未能及时取得回答。如果 Agent 仍在处理，请稍后再试。";
-          } else {
-            console.error(`项目问答失败 (${errorName(error)})`);
-            content = "暂时无法生成回答，请稍后再试。";
-          }
-        }
-      }
-      await interaction.editReply(content);
-    } finally {
-      pending.delete(sessionKey);
-    }
-  }
 
   client.once(Events.ClientReady, async (ready) => {
     try {
-      const command = new SlashCommandBuilder()
-        .setName("ask")
-        .setDescription("询问配置的 GitHub 仓库近期动态")
-        .addStringOption((option) => option.setName("question").setDescription("你的问题").setRequired(true).setMaxLength(500));
       const channels = await Promise.all([...subscriptions].map(async ([channelId, subscription]) => {
         const channel = await ready.channels.fetch(channelId);
         if (!channel?.isSendable() || channel.isDMBased() || channel.guildId !== guildId) {
@@ -119,14 +79,16 @@ async function main() {
         }
         return { channel, subscription };
       }));
-      await ready.application.commands.create(command.toJSON(), guildId);
       if (shutdown.signal.aborted) return;
+      void ready.guilds.fetch(guildId).then(({ commands }) => removeLegacyAskCommand(commands)).catch((error: unknown) => {
+        console.error(`清理旧 /ask 命令失败 (${errorName(error)})`);
+      });
       pollTask = pollActivity(channels).catch((error: unknown) => {
         console.error(`播报循环退出 (${errorName(error)})`);
         process.exitCode = 1;
         stop();
       });
-      console.log(`已在服务器 ${guildId} 注册 /ask，播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
+      console.log(`已在服务器 ${guildId} 启动，播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
     } catch (error) {
       console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);
       process.exitCode = 1;
@@ -174,11 +136,14 @@ async function main() {
   function close() {
     closing ??= (async () => {
       shutdown.abort();
-      client.destroy();
       try {
-        await pollTask;
+        await Promise.all([pollTask, Promise.race([finishQuestions(), sleep(5_000, undefined, { ref: false })])]);
       } finally {
-        await agent.close();
+        try {
+          await client.destroy();
+        } finally {
+          await agent.close();
+        }
       }
     })();
     return closing;

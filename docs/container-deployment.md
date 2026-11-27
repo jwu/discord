@@ -6,7 +6,7 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 正式部署只使用已在 GitHub 发布的稳定 Release，版本 tag 采用 `vX.Y.Z`。部署前以 GitHub Release 的发布状态为准。
 
-1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的 `/ask` 和播报验收。
+1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的消息问答和播报验收。
 2. 将通过验收的提交推送到 `main`，在 GitHub 发布一个指向该提交的稳定 Release。
 3. 在部署主机指定该 Release 的 tag，验证发布状态，从 tag 对应的干净源码构建和安装。发布 Release 后，由部署人员单独启动部署。
 
@@ -50,7 +50,7 @@ systemctl --user daemon-reload
 podman tag "$release_image" localhost/discord-project-bot:local
 ```
 
-Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。问答库继续使用原路径。
+Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。新版 Pi Durable 会使用 `/state/discord-ask.messages.sqlite3`，旧库保留在原路径。
 
 ### 迁移已有播报库
 
@@ -93,4 +93,5 @@ Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需
 
 - 用 `podman inspect discord-project-bot` 确认网络模式为 `none`，并验证容器没有到宿主机、局域网或 Tailscale 的直接网络路由。
 - 验证出口只接收 Discord REST、Discord Gateway 和 GitHub API 的目标地址。验证 Magpie 模型接口可用以及管理接口拒绝访问。
-- 在配置频道试 `/ask`，确认模型回复。首轮初始化的仓库只记录基线，之后发现新事件才播报。重启后检查播报去重和问答会话状态都保留。
+- 在已订阅频道及其线程中 @ Bot 提问，然后关闭回复提醒并直接回复 Bot 的答案，确认都在原频道或线程收到回答。确认未订阅频道中的 @ 保持静默，旧 `/ask` 命令已移除。
+- 首轮初始化的仓库只记录基线，之后发现新事件才播报。重启后检查播报去重，并回复重启前的 Bot 消息验证续聊。
