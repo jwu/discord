@@ -4,17 +4,13 @@ import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
-import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
+import { discordText, fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "Unknown error";
-}
-
-function discordText(content: string) {
-  return content.length > 1900 ? `${content.slice(0, 1899).toWellFormed()}…` : content;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string) {
@@ -154,10 +150,12 @@ async function main() {
         channelId: channel.id,
         repos: subscription.repos,
         announcementTypes: subscription.announcementTypes,
+        announcementIntervals: subscription.announcementIntervals,
         maxEventAgeMinutes: announcementMaxAgeMinutes,
         summarize: agent.summarize,
+        summarizeDigest: agent.summarizeDigest,
         publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
-        onError: (repo, reason) => console.error(`频道 ${channel.id} 的 ${repo} 播报暂未完成 (${reason})`),
+        onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${reason})`),
       }),
     })), {
       signal: shutdown.signal,

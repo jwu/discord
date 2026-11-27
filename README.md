@@ -1,6 +1,6 @@
 # GitHub 项目动态 Bot
 
-一个 Node.js 进程运行 Discord Bot 和 Pi Durable。每个项目频道可以订阅一批 GitHub 仓库，Bot 定时播报这些仓库的新事件。频道成员可以通过 `/ask` 查询同一批仓库的近期动态。播报上下文按仓库保存，问答上下文按服务器、频道、提问者和订阅仓库集合保存。
+一个 Node.js 进程运行 Discord Bot 和 Pi Durable。每个项目频道可以订阅一批 GitHub 仓库，Bot 即时播报或定时汇总这些仓库的新事件。频道成员可以通过 `/ask` 查询同一批仓库的近期动态。问答上下文按服务器、频道、提问者和订阅仓库集合保存。
 
 ## 开发运行
 
@@ -39,7 +39,7 @@ npm start -- ./settings.test.json
 | --- | --- |
 | `GITHUB_TOKEN` | 提高 GitHub 请求额度，或读取凭据有权访问的仓库。频道成员可以通过播报和 `/ask` 看到该频道订阅的仓库动态。 |
 | `POLL_INTERVAL_SECONDS` | 频道播报轮询的默认间隔，默认 300 秒。设为 60 到 2147483 之间的 JSON 整数。 |
-| `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报允许的事件时长上限，单位为分钟，默认 60。 |
+| `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报事件年龄上限，单位为分钟，默认 60。入队时适用于所有类型，即时待发批次在发送结果仍可确定为未送达时也会检查。 |
 | `STATE_PATH` | 播报 SQLite 的基础路径，默认 `github-discord.sqlite3`。每个频道的文件名会加入频道 ID。 |
 | `DISCORD_ASK_STATE_PATH` | Pi Durable 的对话和任务 SQLite 路径，默认 `discord-ask.sqlite3`。 |
 | `DISCORD_MODEL_PROVIDER` | `openai` 或 `magpie`，默认 `openai`。 |
@@ -64,14 +64,14 @@ npm start -- ./settings.test.json
 
 ### 播报事件
 
-在频道订阅里设置 `events`，选择要播报的事件类型。同一个仓库可以在不同频道使用不同的列表。
+在频道订阅里设置 `events`，选择要播报的事件类型。数组中的类型即时推送。对象中的键是事件类型，值为 `null` 时即时推送，为 60 到 2147483 之间的 JSON 整数时按该秒数定时汇总。两种写法都只订阅列出的类型。
 
 ```json
 {
   "DISCORD_CHANNEL_REPOS": {
     "123456789012345679": {
       "repos": ["cli/cli", "astral-sh/uv"],
-      "events": ["issues", "pull_request"],
+      "events": { "push": null, "issues": 3600 },
       "pollIntervalSeconds": 120
     },
     "123456789012345680": {
@@ -82,7 +82,7 @@ npm start -- ./settings.test.json
 }
 ```
 
-| `events` 值 | 播报内容 |
+| 事件类型 | 播报内容 |
 | --- | --- |
 | `push` | GitHub 推送事件。一次推送可包含多个 commit，摘要附提交或比较链接。 |
 | `issues` | Issue 新建、重开、关闭。 |
@@ -92,9 +92,15 @@ npm start -- ./settings.test.json
 | `pull_request_review_comment` | PR diff 上新增行内评论。 |
 | `commit_comment` | commit 上新增评论。 |
 
-省略 `events` 或沿用仓库数组时，默认播报 Push、Issue、PR 和 Release。各类评论通过 `events` 单独启用，播报会使用 GitHub 提供的评论内容和原文链接。将 `events` 设为 `[]` 或 `{}` 会暂停新播报，`/ask` 仍可查询订阅仓库。暂停时，结果未知的批次仍用原 nonce 重试。其余已排队批次原样保留，整批过期后删除。恢复播报时，未发送或已确认未送达的批次按当时的订阅和时效重新过滤。
+省略 `events` 或沿用仓库数组时，默认即时播报 Push、Issue、PR 和 Release。通过 `events` 单独启用评论后，播报会使用 GitHub 提供的评论内容和原文链接。设为 `[]` 或 `{}` 可暂停新播报，`/ask` 仍可查询订阅仓库。
 
-每轮以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。未发送或已确认未送达的批次在后续轮询也会过滤过期事件，混合批次仅用剩余事件重新生成摘要。`/ask` 继续查询 GitHub 返回的近期事件。 GitHub Events 可能延迟到达，较短的时限会略过更多延迟事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
+定时汇总按频道和事件类型独立计时。第一条待发事件入队时开启窗口。该频道的轮询开始处理时会冻结到期的窗口，将其中跨仓库的事件合并为一条摘要。当轮新发现的事件进入下一个窗口。频道仍按 `pollIntervalSeconds` 拉取。按配置的计时，首条事件最多等待汇总间隔加一个频道轮询间隔。轮询从上轮处理完成时开始计时，实际送达还受拉取、生成、发送和重试耗时影响。
+
+每个窗口向模型提供按事件时间取最近 50 条的明细，其余事件仅提供按仓库汇总的数量和代表链接。Bot 在摘要正文后附上固定页脚，列出省略的事件总数、最多 10 个仓库的计数和代表链接，以及剩余仓库数。模型指令要求按仓库归类并控制在 1500 字符以内。Bot 在 1900 字符的发送上限内为页脚预留空间，只截断正文。成功发送后，整个窗口的事件均计为已处理。
+
+入队时以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。从未尝试发送或明确未送达的即时批次每轮重新检查时效，有剩余事件时按需重新生成摘要。定时汇总的事件只在入队时检查时效。事件类型切换即时和汇总后，待发事件各自沿用入队时的模式，已有汇总窗口保留原到期时间，新事件按切换后的模式入队。较短的时效会略过更多延迟到达的 GitHub 事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
+
+数组或省略 `events` 时沿用原有播报会话键 `announce:<仓库>`，自定义数组类型集以 `:<排序后的类型列表>` 为后缀。对象配置中的即时播报使用 `announce:immediate:<频道 ID>:<仓库>:<排序后的即时类型列表>`，定时汇总使用 `announce:digest:<频道 ID>:<事件类型>:<排序后的订阅仓库列表>`。键中的类型使用 GitHub Events 名称，例如 `IssuesEvent`，列表用逗号分隔。仓库订阅集合变更时，汇总使用对应集合的会话上下文。
 
 ## 测试环境联调
 
@@ -106,11 +112,15 @@ npm start -- ./settings.test.json
 
 问答会话库可以继续使用原来的 `DISCORD_ASK_STATE_PATH`。每份状态只由一个 Bot 实例写入。
 
-待播报事件和生成后的摘要都会落盘。单次发送最多等待 30 秒。结果未知的批次会保留原事件、摘要和 Discord 消息 nonce，并把频道的下一轮轮询间隔缩短到 60 秒。这次重试会完整轮询一次该频道，重新拉取它订阅的所有仓库。未配置 `GITHUB_TOKEN` 时，请将这些拉取计入 GitHub API 请求额度。只要播报库仍打开，晚到的成功响应也会清除待发批次。Discord 仅在最近几分钟内按 nonce 去重。长时间停机、限流或上游请求延迟都可能让重试超出去重窗口，届时可能出现重复播报。Bot 不查询 Discord 历史来对账。
+待播报事件、汇总窗口的到期时间和生成后的摘要都会落盘。单次发送最多等待 30 秒。成功后删除待发批次，播报库仍打开时也会处理晚到的结果。若本地暂时无法写入，Bot 会记住已知结果并在后续轮询重试写入，已确认送达的批次不会再次发送。
 
-Pi Durable 会保留问答上下文，重启时尚未发送的 Discord 交互回复不会自动补发。
+超时、取消、网络错误或 5xx 会使结果未知。结果未知的批次会保留原事件、摘要和 Discord 消息 nonce，按原样重试，频道下一轮的轮询间隔缩短到 60 秒。这轮会重新拉取该频道订阅的仓库，计入 GitHub API 请求额度。最终收到明确拒绝的 4xx，且此前没有其他结果未知的尝试时，批次按尚未尝试发送处理。后续收到的 4xx 无法确认此前未知的尝试。
 
-用 `npm run typecheck` 运行严格类型检查。用 `npm test` 离线验证旧库兼容、播报补发、频道订阅与轮询调度、问答持久化。
+订阅被移除时，Bot 会从尚未尝试发送或明确未送达的批次中滤掉相应事件。有剩余事件的汇总窗口沿用原到期时间。暂停期间仍会重试结果未知的批次，其余批次留待恢复订阅后再过滤和发送，即时批次在暂停期间整批过期后会删除。
+
+重试的去重保证限于 Discord 的 nonce 去重时间窗。若 Discord 已接受消息、本地仍未确认，且恢复重试时已超出去重时间窗，可能重复播报。Pi Durable 会保留问答上下文，重启时尚未发送的 Discord 交互回复不会自动补发。
+
+用 `npm run typecheck` 运行严格类型检查。用 `npm test` 离线验证旧库兼容、播报补发、频道订阅与轮询调度、汇总窗口与会话隔离、问答持久化。
 
 ## 部署
 

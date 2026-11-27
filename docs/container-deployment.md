@@ -52,9 +52,13 @@ podman tag "$release_image" localhost/discord-project-bot:local
 
 Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。问答库继续使用原路径。
 
-频道可在订阅对象中用 `pollIntervalSeconds` 覆盖全局 `POLL_INTERVAL_SECONDS`，更新配置后重启 Bot 即可应用。[频道订阅配置](../README.md#频道订阅)
+频道可用 `pollIntervalSeconds` 覆盖全局轮询间隔，并用 `events` 对象为指定类型设置定时汇总。更新配置后重启 Bot 即可应用。已有汇总窗口及待发摘要保存在对应频道的 `STATE_PATH` 派生文件中。即时批次在尚未发送或明确未送达时仍按事件时间过期，汇总事件只在入队时检查时效。切换播报模式后，待发事件沿用入队时的模式。 [频道订阅配置](../README.md#频道订阅)
+
+发送结果未知时，重试会使用原摘要和 nonce，去重保证限于 Discord 的 nonce 去重时间窗。若远端已接受消息、本地仍未确认，而且恢复重试时已超出去重时间窗，可能重复播报。 [状态与重启](../README.md#状态与重启)
 
 ### 迁移已有播报库
+
+已经按频道存库的部署可直接沿用原文件。Bot 启动时会自动创建汇总窗口和事件表。
 
 首次从共享播报库切换到按频道存库时，在完成 Release 检查、构建和预热后，按下面的步骤迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。
 
@@ -101,4 +105,4 @@ Bot 收到停止信号后会中止轮询和正在进行的问答处理，关闭 
 
 - 用 `podman inspect discord-project-bot` 确认网络模式为 `none`，并验证容器没有到宿主机、局域网或 Tailscale 的直接网络路由。
 - 验证出口只接收 Discord REST、Discord Gateway 和 GitHub API 的目标地址。验证 Magpie 模型接口可用以及管理接口拒绝访问。
-- 在配置频道试 `/ask`，确认模型回复。首轮初始化的仓库只记录基线，之后发现新事件才播报。重启后检查播报去重和问答会话状态都保留。
+- 在配置频道试 `/ask`，确认模型回复。首轮初始化的仓库只记录基线，之后发现新事件才播报。配置了定时汇总的频道应在到期后的轮询中收到合并摘要。重启后检查汇总窗口、播报去重和问答会话状态都保留。
