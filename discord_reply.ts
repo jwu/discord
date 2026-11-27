@@ -87,9 +87,12 @@ export async function readReplyHistory(
 }
 
 const discordReplyLimit = 1900;
+const discordReplyMaxParts = 8;
+const omissionNotice = "（回答过长，剩余内容已省略）";
 const fenceLineStart = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/;
 
 type CodeFence = { marker: string; opener: string };
+type ReplyPart = { prefix: string; source: string; suffix: string };
 
 function isClosingFence(open: CodeFence, marker: string, rest: string) {
   return marker[0] === open.marker[0] && marker.length >= open.marker.length && !rest.trim();
@@ -172,9 +175,9 @@ function continuedLineLimit(content: string, start: number, open?: CodeFence) {
   return start + match[0].indexOf(match[1]) + (open?.marker.length ?? 3) - 1;
 }
 
-export function* discordReplyParts(content: string) {
+function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 0): Generator<ReplyPart> {
   if (content.length <= discordReplyLimit) {
-    if (content) yield { prefix: "", source: content, suffix: "" };
+    if (content.trim()) yield { prefix: "", source: content, suffix: "" };
     return;
   }
   const fences = codeFenceBoundaries(content);
@@ -189,10 +192,12 @@ export function* discordReplyParts(content: string) {
   }
 
   let start = 0;
-  while (start < content.length) {
+  let count = 0;
+  while (start < content.length && count < maxParts) {
     const inherited = fences[fenceIndex - 1]?.open;
     const prefix = inherited?.opener ?? "";
-    const hardEnd = start + discordReplyLimit - prefix.length;
+    const reserve = count === maxParts - 1 ? lastPartReserve : 0;
+    const hardEnd = start + discordReplyLimit - prefix.length - reserve;
     const maxEnd = Math.min(hardEnd, continuedLineLimit(content, start, inherited));
     const finalSuffix = inherited && fences.at(-1)?.open === inherited ? closing(content.length, inherited) : "";
     if (content.length <= maxEnd && content.length + finalSuffix.length <= hardEnd) {
@@ -205,10 +210,11 @@ export function* discordReplyParts(content: string) {
     const paragraph = Math.max(content.lastIndexOf("\n\n", maxEnd - 2) + 2, content.lastIndexOf("\r\n\r\n", maxEnd - 4) + 4);
     const line = content.lastIndexOf("\n", maxEnd - 1) + 1;
     let cut = cutAt(paragraph >= midpoint ? paragraph : line >= midpoint ? line : maxEnd);
+    if (!prefix && !cut.open && !content.slice(start, cut.end).trim()) cut = cutAt(maxEnd);
     const next = fences[cut.index];
     // Keep the closing marker with its code, even when the following newline will need its own part.
     if (cut.open && next && next.end <= maxEnd) cut = cutAt(next.lineEnd <= maxEnd ? next.lineEnd : next.end);
-    while (true) {
+    while (cut.end > start) {
       const end = cut.open && cut.end + closing(cut.end, cut.open).length > hardEnd
         ? hardEnd - cut.open.marker.length - 1
         : keepFenceContext(content, start, cut.end, cut.open);
@@ -216,12 +222,67 @@ export function* discordReplyParts(content: string) {
       cut = cutAt(end);
     }
 
+    if (cut.end <= start) return;
     const source = content.slice(start, cut.end);
     const suffix = cut.open ? closing(cut.end, cut.open) : "";
-    if (prefix || suffix || source.trim()) yield { prefix, source, suffix };
+    if (!prefix && !suffix && !source.trim()) return;
+    yield { prefix, source, suffix };
+    count++;
     fenceIndex = cut.index;
     start = cut.end;
   }
+}
+
+function plainReplyParts(content: string) {
+  const parts: ReplyPart[] = [];
+  let start = 0;
+  while (start < content.length) {
+    if (parts.length === discordReplyMaxParts) return;
+    let end = safeSplitPoint(content, Math.min(start + discordReplyLimit, content.length));
+    let source = content.slice(start, end);
+    const text = source.trimEnd();
+    if (!text) return;
+    const nextEnd = safeSplitPoint(content, Math.min(end + discordReplyLimit, content.length));
+    if (end < content.length && !content.slice(end, nextEnd).trim()) {
+      // Leave a character for the next part to carry the following whitespace with it.
+      const earlier = safeSplitPoint(content, start + text.length - 1);
+      const head = content.slice(start, earlier);
+      if (head.trim()) {
+        end = earlier;
+        source = head;
+      }
+    }
+    parts.push({ prefix: "", source, suffix: "" });
+    start = end;
+  }
+  return parts;
+}
+
+export function discordReplyParts(content: string) {
+  const parts = Array.from(fencedReplyParts(content, discordReplyMaxParts + 1));
+  const covered = parts.reduce((length, part) => length + part.source.length, 0);
+  if (parts.length <= discordReplyMaxParts && covered === content.length) return parts;
+
+  if (content.length <= discordReplyMaxParts * discordReplyLimit) {
+    const plain = plainReplyParts(content);
+    if (plain) {
+      console.debug("Discord reply cannot fit in sendable parts with code fence preservation. Splitting as plain text.");
+      return plain;
+    }
+  }
+
+  const truncated = Array.from(fencedReplyParts(content, discordReplyMaxParts, omissionNotice.length + 1));
+  const last = truncated.at(-1);
+  if (last) {
+    const separator = (last.suffix || last.source).endsWith("\n") ? "" : "\n";
+    const notice = separator + omissionNotice;
+    if (last.prefix.length + last.source.length + last.suffix.length + notice.length <= discordReplyLimit) {
+      last.suffix += notice;
+      return truncated;
+    }
+  }
+  truncated.push({ prefix: "", source: "", suffix: omissionNotice });
+  return truncated;
 }
 
 export function splitDiscordReply(content: string): string[] {
