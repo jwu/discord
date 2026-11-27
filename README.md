@@ -6,7 +6,7 @@
 
 需要 Node.js 24+。`npm start` 直接运行 TypeScript 入口，无需预编译。在 Discord Developer Portal 创建应用，用 `bot` 安装范围将它加入服务器。在 **Bot > Privileged Gateway Intents** 中开启 **Message Content Intent**。给 Bot 授予 **View Channel**、**Send Messages**、**Read Message History** 和 **Send Messages in Threads** 权限。开启 Discord 开发者模式后，复制服务器和频道的 ID。 [Discord Developer Portal](https://discord.com/developers/applications)
 
-仓库根目录的 `./settings.test.json` 用于测试，`./settings.json` 用于正式部署。部署时把正式配置复制到目标主机的 `~/.config/discord-bot/settings.json`。两份文件各自包含凭据和运行设置，并由 Git 忽略。下面是本地测试示例。将 Token 和 Discord ID 换成实际值，并把文件权限设为 `0600`。
+仓库根目录的 `./settings.test.json` 用于测试，`./settings.json` 用于正式部署。部署脚本会把正式配置安装到目标主机的 `~/.config/discord-bot/settings.json`。两份文件各自包含凭据和运行设置，并由 Git 忽略。下面是采用容器状态路径的配置示例。实际运行时，将 Token 和 Discord ID 换成实际值，并把文件权限设为 `0600`。
 
 ```json
 {
@@ -15,16 +15,19 @@
   "DISCORD_CHANNEL_REPOS": {
     "123456789012345679": {
       "repos": ["jwu/discord-bot-sandbox", "cli/cli"],
+      "events": { "push": null, "issues": 3600 },
       "pollIntervalSeconds": 60
     },
     "123456789012345680": ["cli/cli", "astral-sh/uv"]
   },
   "DISCORD_MODEL_PROVIDER": "magpie",
   "POLL_INTERVAL_SECONDS": 300,
-  "STATE_PATH": "./github-discord-test.sqlite3",
-  "DISCORD_ASK_STATE_PATH": "./discord-ask-test.sqlite3"
+  "STATE_PATH": "/state/github-discord.sqlite3",
+  "DISCORD_ASK_STATE_PATH": "/state/discord-ask.sqlite3"
 }
 ```
+
+本地运行时，把 `./settings.test.json` 里的两个状态路径分别设为 `./github-discord-test.sqlite3` 和 `./discord-ask-test.sqlite3`。
 
 ```sh
 npm ci
@@ -114,7 +117,7 @@ npm start -- ./settings.test.json
 
 升级后，Pi Durable 默认使用 `discord-ask.messages.sqlite3`，启动日志会显示实际路径。`/state/custom` 和 `/state/custom.sqlite3` 都会解析到 `/state/custom.messages.sqlite3`，请为不同实例选择不同的派生路径。常规部署应配置基础路径，由程序派生运行文件名。仅在明确选择新版问答库时，才把 `DISCORD_ASK_STATE_PATH` 显式设为以 `.messages.sqlite3` 结尾的路径。把新库纳入备份和监控，旧会话库保存在原路径以备回滚。续聊从 Discord 回复链获取上下文。每份状态只由一个 Bot 实例写入。
 
-待播报事件、汇总窗口的到期时间和生成后的摘要都会落盘。单次发送最多等待 30 秒。成功后删除待发批次，播报库仍打开时也会处理晚到的结果。若本地暂时无法写入，Bot 会记住已知结果并在后续轮询重试写入，已确认送达的批次不会再次发送。
+待播报事件、汇总窗口的到期时间和生成后的摘要都会落盘。单次发送最多等待 30 秒。成功后删除待发批次，播报库仍打开时也会处理晚到的结果。若本地暂时无法写入，Bot 会在内存中记住已知结果，在后续轮询和正常关闭时重试写入。已确认送达的批次在进程内不会再次发送。
 
 超时、取消、网络错误或 5xx 会使结果未知。结果未知的批次会保留原事件、摘要和 Discord 消息 nonce，按原样重试。该频道这一轮处理完成后，将下一次轮询安排到至多 60 秒后；同一轮的其他仓库拉取、生成和发送都会计入本轮耗时。这个间隔从处理完成时开始计算，不是从发送结果未知时开始，因此不能保证未知结果在 60 秒内重发。下一轮会重新拉取该频道订阅的仓库，计入 GitHub API 请求额度。最终收到明确拒绝的 4xx，且此前没有其他结果未知的尝试时，批次按尚未尝试发送处理。后续收到的 4xx 无法确认此前未知的尝试。
 
@@ -126,4 +129,4 @@ npm start -- ./settings.test.json
 
 ## 部署
 
-正式部署以 GitHub 已发布的稳定 Release 为入口。测试服验收通过后发布版本，再由部署人员从该 Release 的 tag 构建和部署。[从 Mac 一键部署](docs/container-deployment.md#从-mac-一键部署) · [正式发布与容器部署](docs/container-deployment.md#正式发布门槛) · [网络与权限边界](docs/deployment-security.md)
+测试服验收通过后发布稳定 Release，再由部署人员运行 `npm run deploy -- vX.Y.Z`。[从 Mac 一键部署](docs/container-deployment.md#从-mac-一键部署) · [正式发布与容器部署](docs/container-deployment.md#正式发布门槛) · [网络与权限边界](docs/deployment-security.md)

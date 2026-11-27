@@ -165,6 +165,55 @@ for (const outcome of ["delivery", "definitive rejection"] as const) {
   });
 }
 
+for (const outcome of ["delivery", "definitive rejection", "persistent write lock"] as const) {
+  test(`feed close retries an in-memory settlement after ${outcome}`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "discord-feed-close-"));
+    const statePath = join(directory, "feed.sqlite3");
+    const shutdown = new AbortController();
+    const publishStarted = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<void>();
+    const errors: string[] = [];
+    try {
+      const feed = openProjectFeed({
+        statePath, channelId, repos: [repo], summarize: async () => "summary",
+        publish: () => {
+          publishStarted.resolve();
+          return response.promise;
+        },
+        onError: (_repo, reason) => errors.push(reason),
+      });
+      using reader = new DatabaseSync(statePath, { readOnly: true });
+      try {
+        await feed.tick(snapshot([]), shutdown.signal);
+        const tick = feed.tick(snapshot([push]), shutdown.signal);
+        await Promise.race([publishStarted.promise, tick]);
+        shutdown.abort();
+        await assert.rejects(tick, { name: "AbortError" });
+        reader.exec("BEGIN; SELECT id FROM pending_announcements;");
+        if (outcome === "definitive rejection") response.reject(rejection);
+        else response.resolve();
+        await nextTurn();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /保存 Discord 发送结果失败.*database is locked/);
+        if (outcome !== "persistent write lock") reader.exec("ROLLBACK");
+      } finally {
+        feed.close();
+      }
+      if (outcome === "persistent write lock") {
+        reader.exec("ROLLBACK");
+        assert.deepEqual(errors, [errors[0], errors[0]]);
+      } else {
+        assert.equal(errors.length, 1);
+      }
+      const row = reader.prepare("SELECT sending, content FROM pending_announcements").get();
+      if (outcome === "delivery") assert.equal(row, undefined);
+      else assert.deepEqual({ ...row }, { sending: outcome === "definitive rejection" ? 0 : 1, content: "summary" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
+
 test("a late success settles an announcement after a newer POST has started", { timeout: 2_000 }, async () => {
   const shutdown = new AbortController();
   const first = Promise.withResolvers<void>();
@@ -221,6 +270,38 @@ test("a failed tick keeps the short retry when an unconfirmed send exists or its
   });
   assert.deepEqual(channels.map(({ nextAt }) => nextAt), [60_100, 60_100, 2_147_483_100]);
   assert.deepEqual(errors, [tickError, tickError, queryError, tickError]);
+});
+
+test("poll shutdown waits for the question drain before closing feeds", async () => {
+  const shutdown = new AbortController();
+  const polling = Promise.withResolvers<void>();
+  const draining = Promise.withResolvers<void>();
+  const questionsDone = Promise.withResolvers<void>();
+  let closed = false;
+  const poll = runProjectPoll([{
+    channelId, repos: [repo], pollIntervalSeconds: 60,
+    openFeed: () => ({ async tick() {}, close() { closed = true; } }),
+  }], {
+    signal: shutdown.signal,
+    fetchActivity: async () => {
+      polling.resolve();
+      return snapshot([]);
+    },
+    onOpenError: (_channelId, error) => assert.ifError(error),
+    onFetchError: assert.ifError,
+    onTickError: assert.ifError,
+    beforeClose: () => {
+      draining.resolve();
+      return questionsDone.promise;
+    },
+  });
+  await Promise.race([polling.promise, poll]);
+  shutdown.abort();
+  await Promise.race([draining.promise, poll]);
+  assert.equal(closed, false);
+  questionsDone.resolve();
+  await poll;
+  assert.equal(closed, true);
 });
 
 test("a paused channel retries an unknown send after 60 seconds, even after a definite rejection", async () => {

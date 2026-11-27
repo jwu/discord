@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
 import { configureBotModels } from "./bot_models.ts";
+import { logReady } from "./bot_ready.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
@@ -88,6 +89,7 @@ async function main() {
         stop();
       });
       console.log(`已在服务器 ${guildId} 启动，播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
+      logReady();
     } catch (error) {
       if (shutdown.signal.aborted) return;
       console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);

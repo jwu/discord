@@ -424,10 +424,14 @@ function createProjectFeed(db: DatabaseSync, {
       return pendingSettlements.size > 0 || Boolean(unconfirmed.get(channelId, channelId));
     },
     close() {
-      db.close();
-      closed = true;
-      latestSends.clear();
-      pendingSettlements.clear();
+      try {
+        for (const settlement of pendingSettlements.values()) persistSettlement(settlement);
+      } finally {
+        db.close();
+        closed = true;
+        latestSends.clear();
+        pendingSettlements.clear();
+      }
     },
   };
 }
