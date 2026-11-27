@@ -50,7 +50,7 @@ systemctl --user daemon-reload
 podman tag "$release_image" localhost/discord-project-bot:local
 ```
 
-Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。启动日志应显示 Pi Durable 打开 `/state/discord-ask.messages.sqlite3`。自定义路径已有 `.messages.sqlite3` 后缀时直接使用，普通 `.sqlite3` 后缀会替换为 `.messages.sqlite3`，其余路径会追加 `.messages.sqlite3`。`/state/custom` 与 `/state/custom.sqlite3` 都会得到 `/state/custom.messages.sqlite3`，请避免多个实例使用同一派生路径。把新库纳入备份和监控，旧库留在原路径以备回滚。
+Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。启动日志应显示 Pi Durable 打开 `/state/discord-ask.messages.sqlite3`。普通 `.sqlite3` 后缀会替换为 `.messages.sqlite3`，其余文件名会追加 `.messages.sqlite3`。常规部署应配置基础路径，由程序派生运行文件名。显式配置以 `.messages.sqlite3` 结尾的路径会直接打开该文件，因此该路径必须指向新版问答库。`/state/custom` 与 `/state/custom.sqlite3` 都会得到 `/state/custom.messages.sqlite3`，请避免多个实例使用同一派生路径。把新库纳入备份和监控，旧库留在原路径以备回滚。
 
 ### 迁移已有播报库
 

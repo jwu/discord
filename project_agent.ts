@@ -39,7 +39,7 @@ type AskRequest = AgentRequest & {
   snapshot: ProjectSnapshot;
   replyHistory: ReplyHistoryEntry[];
   // Lets the caller report the deadline before the conversation confirms it is idle.
-  onCancellation?(stopped: Promise<void>): void;
+  onCancellation?(stop: () => Promise<void>): void;
 };
 export type SummarizeRequest = AgentRequest & {
   repo: string;
@@ -104,10 +104,17 @@ export async function openProjectAgent({ statePath, models, model }: AgentOption
     const id = await root.commit(async (tx) => {
       const session = await tx.doc(SessionConversation, sessionKey, null);
       if (session.id) return session.id;
-      session.id = legacyConversations && Object.hasOwn(legacyConversations, sessionKey)
-        ? legacyConversations[sessionKey]
-        : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
-      return session.id;
+      if (legacyConversations && Object.hasOwn(legacyConversations, sessionKey)) {
+        const legacyId = legacyConversations[sessionKey];
+        if (Number.isSafeInteger(legacyId) && legacyId > root.id && await tx.conversation(legacyId)) {
+          session.id = legacyId;
+          return legacyId;
+        }
+        console.warn(`Pi Durable 旧会话索引指向不存在的会话 (${sessionKey})`);
+      }
+      const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      session.id = id;
+      return id;
     }, context);
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("找不到对应的 Pi Durable 会话");
@@ -139,9 +146,9 @@ export async function openProjectAgent({ statePath, models, model }: AgentOption
       input: { question, githubSnapshot: snapshot, replyHistory },
       instructions: answerInstructions,
     }, async (conversation) => {
-      const stopped = conversation.abort(BACKGROUND_CONTEXT);
-      if (onCancellation) onCancellation(stopped);
-      else await stopped;
+      const stop = () => conversation.abort(BACKGROUND_CONTEXT);
+      if (onCancellation) onCancellation(stop);
+      else await stop();
     }),
     summarize: ({ repo, events, announcementTypes, requestId, signal }: SummarizeRequest) => run({
       sessionKey: announcementTypes ? `announce:${repo}:${[...announcementTypes].sort().join(",")}` : `announce:${repo}`,

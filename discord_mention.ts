@@ -16,10 +16,29 @@ type MentionOptions = {
   onError(error: unknown): void;
 };
 
+async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSignal, onError: MentionOptions["onError"]) {
+  const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(300_000)]);
+  for (let backoff = 1_000; ; backoff = Math.min(backoff * 2, 30_000)) {
+    // Request cancellation once even on shutdown, while the storage may still be open.
+    const attempt = Promise.resolve().then(stop).then(() => true, () => false);
+    if (await untilAborted(deadline, () => attempt)) return;
+    if (deadline.aborted) break;
+    const retry = AbortSignal.any([deadline, AbortSignal.timeout(backoff)]);
+    await new Promise<void>((resolve) => { addAbortListener(retry, () => resolve()); });
+    if (deadline.aborted) break;
+  }
+  if (!shutdown.aborted) {
+    onError(new DOMException("Pi Durable 会话在 5 分钟内未确认空闲", "QuestionCancellationTimeout"));
+  }
+}
+
+type PendingQuestion = { verification?: Promise<boolean> };
+
 export function createMentionHandler(
-  { guildId, subscriptions, shutdown, fetchActivity, fetchMessage, ask, onError }: MentionOptions & { fetchMessage: FetchMessage },
+  { guildId, subscriptions, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError }:
+    MentionOptions & { fetchMessage: FetchMessage; findCachedMessage?: (channelId: string, messageId: string) => ReplyMessage | undefined },
 ) {
-  const pending = new Set<string>();
+  const pending = new Map<string, PendingQuestion>();
   return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
     if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
     const subscriptionId = channel.threadParentId === undefined ? message.channelId : channel.threadParentId;
@@ -28,30 +47,50 @@ export function createMentionHandler(
 
     const text = stripBotMention(message.content, botId);
     const mentioned = text !== message.content;
-    if (!mentioned && !replyTargetId(message)) return;
+    const referenceId = mentioned ? undefined : replyTargetId(message);
+    if (!mentioned && (!referenceId || referenceId === message.id)) return;
+    let firstReply = referenceId ? findCachedMessage?.(message.channelId, referenceId) : undefined;
+    if (firstReply && !isBotReplyTarget(firstReply, botId)) return;
 
+    const question = text.trim();
     const pendingKey = `${message.channelId}:${message.author.id}`;
-    const ownsPending = !pending.has(pendingKey);
-    if (ownsPending) pending.add(pendingKey);
+    const previous = pending.get(pendingKey);
+    const needsVerification = !mentioned && !firstReply;
+    const checking = needsVerification && !previous && question ? Promise.withResolvers<boolean>() : undefined;
+    const slot: PendingQuestion = { verification: checking?.promise };
+    if (checking) pending.set(pendingKey, slot);
+    const release = () => {
+      if (pending.get(pendingKey) === slot) pending.delete(pendingKey);
+    };
     let cancellation: Promise<void> | undefined;
     try {
       const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
       const historyDeadline = AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
-      let firstReply: ReplyMessage | undefined;
-      if (!mentioned) {
+      if (needsVerification) {
         firstReply = await fetchReply(message, fetchMessage, historyDeadline, new Set([message.id]));
-        if (!firstReply || !isBotReplyTarget(firstReply, botId) || shutdown.aborted) return;
+        if (!firstReply || !isBotReplyTarget(firstReply, botId) || historyDeadline.aborted) return;
       }
 
-      const question = text.trim();
       if (!question) {
         await sendDiscordReply(channel.sendPart, "请 @ Bot 或回复 Bot 的消息，并写上你的问题。", shutdown);
         return;
       }
-      if (!ownsPending) {
+      let blocker = previous ?? pending.get(pendingKey);
+      while (blocker && blocker !== slot && blocker.verification) {
+        const verification = blocker.verification;
+        if (await untilAborted(historyDeadline, () => verification)) break;
+        blocker = pending.get(pendingKey);
+        // A lookup still unverified at the waiter's deadline can no longer reserve the slot.
+        if (historyDeadline.aborted && blocker?.verification) blocker = undefined;
+      }
+      if (shutdown.aborted) return;
+      if (blocker && blocker !== slot) {
         await sendDiscordReply(channel.sendPart, "上一条问题还在处理中，请稍后再问。", shutdown);
         return;
       }
+      pending.set(pendingKey, slot);
+      slot.verification = undefined;
+      checking?.resolve(true);
 
       const sendTyping = async () => {
         try {
@@ -78,9 +117,8 @@ export function createMentionHandler(
             const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
             answer = await ask({
               sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline,
-              onCancellation: (stopped) => {
-                // Keep the key occupied until Durable confirms the conversation is idle.
-                const confirmed = stopped.then(() => { pending.delete(pendingKey); }, onError);
+              onCancellation: (stop) => {
+                const confirmed = confirmCancellation(stop, shutdown, onError).finally(release);
                 const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);
                 cancellation = untilAborted(waitDeadline, () => confirmed);
               },
@@ -100,22 +138,25 @@ export function createMentionHandler(
         clearInterval(typing);
       }
     } finally {
-      if (ownsPending) {
-        const stopped = cancellation;
-        if (stopped) await stopped;
-        else pending.delete(pendingKey);
-      }
+      if (cancellation) await cancellation;
+      if (!cancellation || shutdown.aborted) release();
+      checking?.resolve(false);
     }
   };
 }
 
 export function listenForQuestions(client: Client, options: MentionOptions) {
+  function findCachedMessage(channelId: string, messageId: string) {
+    const channel = client.channels.cache.get(channelId);
+    const cached = channel?.isTextBased() ? channel.messages.cache.get(messageId) : undefined;
+    if (cached && !cached.partial) return cached;
+  }
   const handle = createMentionHandler({
     ...options,
+    findCachedMessage,
     fetchMessage: async (channelId, messageId, signal) => {
-      const channel = client.channels.cache.get(channelId);
-      const cached = channel?.isTextBased() ? channel.messages.cache.get(messageId) : undefined;
-      if (cached && !cached.partial) return cached;
+      const cached = findCachedMessage(channelId, messageId);
+      if (cached) return cached;
       const message = await client.rest.get(Routes.channelMessage(channelId, messageId), { signal }) as RESTGetAPIChannelMessageResult;
       const reference = message.message_reference;
       return {
@@ -172,7 +213,7 @@ export async function removeLegacyAskCommand(
 export function messageStatePath(path: string) {
   const sqliteSuffix = ".sqlite3";
   const messagesSuffix = `.messages${sqliteSuffix}`;
-  if (path.endsWith(messagesSuffix)) return path;
+  if (path === ":memory:" || path.endsWith(messagesSuffix)) return path;
   const base = path.endsWith(sqliteSuffix) ? path.slice(0, -sqliteSuffix.length) : path;
   return `${base}${messagesSuffix}`;
 }

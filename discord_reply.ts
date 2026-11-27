@@ -86,56 +86,76 @@ export async function readReplyHistory(
   return history.reverse();
 }
 
+type CodeFence = { marker: string; opener: string };
+
+function codeFenceBoundaries(content: string, limit: number) {
+  const boundaries: { start: number; end: number; lineEnd: number; open?: CodeFence }[] = [];
+  let open: CodeFence | undefined;
+  for (const match of content.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm)) {
+    const [line, marker, rest] = match;
+    const start = match.index;
+    const lineEnd = start + line.length;
+    if (open) {
+      if (marker[0] !== open.marker[0] || marker.length < open.marker.length || rest.trim()) continue;
+      const markerLength = line.indexOf(marker) + marker.length;
+      if (open.opener.length + markerLength > limit) continue;
+      boundaries.push({ start, end: start + markerLength, lineEnd });
+      open = undefined;
+    } else {
+      const opener = line.endsWith("\n") ? line : `${line}\n`;
+      // A fence that cannot fit around any payload cannot be reproduced in a Discord message.
+      if (opener.length + marker.length + 3 > limit) continue;
+      open = { opener, marker };
+      boundaries.push({ start, end: lineEnd, lineEnd, open });
+    }
+  }
+  return boundaries;
+}
+
 export function splitDiscordReply(content: string): string[] {
   const limit = 1900;
+  if (content.length <= limit) return content ? [content] : [];
   const parts: string[] = [];
-  const marker = "```";
-  const fences = Array.from(content.matchAll(/(?<![\\`])```(?!`)/g), (match, index) => {
-    const end = match.index + marker.length;
-    if (index % 2) return { start: match.index, end, reopen: undefined };
-    const header = /^[ \t]*([\w+.#-]*)[ \t]*\r?\n/.exec(content.slice(end, end + 102));
-    return { start: match.index, end: end + (header?.[0].length ?? 0), reopen: `${marker}${header?.[1] ?? ""}\n` };
-  });
-  const closeFence = (end: number) => content[end - 1] === "\n" ? marker : `\n${marker}`;
-  const finalSuffix = fences.at(-1)?.reopen ? closeFence(content.length) : "";
+  const fences = codeFenceBoundaries(content, limit);
+  const closing = (end: number, fence: CodeFence) => `${content[end - 1] === "\n" ? "" : "\n"}${fence.marker}`;
   let fenceIndex = 0;
-  let prefix = "";
+  function cutAt(end: number) {
+    let index = fenceIndex;
+    while (index < fences.length && fences[index].end <= end) index++;
+    const next = fences[index];
+    return { index, end: next && next.start < end ? next.start : end, open: fences[index - 1]?.open };
+  }
+
   let start = 0;
   while (start < content.length) {
+    const inherited = fences[fenceIndex - 1]?.open;
+    const prefix = inherited?.opener ?? "";
     const hardEnd = start + limit - prefix.length;
+    const finalSuffix = inherited && fences.at(-1)?.open === inherited ? closing(content.length, inherited) : "";
     if (content.length + finalSuffix.length <= hardEnd) {
       const part = prefix + content.slice(start) + finalSuffix;
       if (part.trim()) parts.push(part);
       break;
     }
 
-    // Reserve room for a synthetic closing fence if the cut lands inside a block.
-    let end = Math.min(content.length, hardEnd - 4);
-    const midpoint = start + Math.floor((end - start) / 2);
-    const paragraph = Math.max(content.lastIndexOf("\n\n", end - 2) + 2, content.lastIndexOf("\r\n\r\n", end - 4) + 4);
-    const line = content.lastIndexOf("\n", end - 1) + 1;
-    if (paragraph >= midpoint) end = paragraph;
-    else if (line >= midpoint) end = line;
-
-    while (fenceIndex < fences.length && fences[fenceIndex].end <= end) fenceIndex++;
-    let reopen = fences[fenceIndex - 1]?.reopen;
-    const next = fences[fenceIndex];
-    if (reopen && next && next.end <= hardEnd) {
-      // Use the original closing fence if it fits, avoiding a reopened empty block.
-      end = next.end;
-      if (content[end] === "\n" && end < hardEnd) end++;
-      else if (content.startsWith("\r\n", end) && end + 2 <= hardEnd) end += 2;
-      reopen = undefined;
-      fenceIndex++;
-    } else if (next && next.start < end) {
-      end = next.start;
+    const maxEnd = Math.min(content.length, hardEnd);
+    const midpoint = start + Math.floor((maxEnd - start) / 2);
+    const paragraph = Math.max(content.lastIndexOf("\n\n", maxEnd - 2) + 2, content.lastIndexOf("\r\n\r\n", maxEnd - 4) + 4);
+    const line = content.lastIndexOf("\n", maxEnd - 1) + 1;
+    let cut = cutAt(paragraph >= midpoint ? paragraph : line >= midpoint ? line : maxEnd);
+    const next = fences[cut.index];
+    // Keep the closing marker with its code, even when the following newline will need its own part.
+    if (cut.open && next && next.end <= hardEnd) cut = cutAt(next.lineEnd <= hardEnd ? next.lineEnd : next.end);
+    while (cut.open && cut.end + closing(cut.end, cut.open).length > hardEnd) {
+      cut = cutAt(hardEnd - cut.open.marker.length - 1);
     }
+
+    let end = cut.end;
     const lastUnit = content.charCodeAt(end - 1);
     if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) end--;
-
-    const part = prefix + content.slice(start, end) + (reopen ? closeFence(end) : "");
+    const part = prefix + content.slice(start, end) + (cut.open ? closing(end, cut.open) : "");
     if (part.trim()) parts.push(part);
-    prefix = reopen ?? "";
+    fenceIndex = cut.index;
     start = end;
   }
   return parts;

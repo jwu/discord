@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type MockTracker } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
@@ -186,22 +187,53 @@ test("rejects a reply received while busy even if its reference resolves after t
   assert.match(replies.at(-1)?.options.content ?? "", /稍后/);
 });
 
-test("a slow reply lookup reserves the slot before a later mention", async () => {
-  for (const targetIsBot of [true, false]) {
-    const target = Promise.withResolvers<ReplyMessage>();
-    const { receive, activity, replies } = harness({ fetchMessage: () => target.promise });
-    const lookup = receive({ id: "slow-reply", type: MessageType.Reply, reference: botReference, content: "More?" });
-    await receive({ id: "late-mention" });
-    assert.equal(activity.length, 0);
-    assert.equal(replies[0].target, "late-mention");
-    assert.match(replies[0].options.content ?? "", /稍后/);
-    target.resolve(targetIsBot ? botMessage : { ...botMessage, author: { id: "person" } });
-    await lookup;
-    await receive({ id: "after-lookup" });
-    assert.deepEqual(replies.map(({ target }) => target),
-      targetIsBot ? ["late-mention", "slow-reply", "after-lookup"] : ["late-mention", "after-lookup"]);
-    assert.equal(activity.length, targetIsBot ? 2 : 1);
-  }
+test("a later mention waits for a slow Reply and receives the busy reply once it is confirmed", async () => {
+  const target = Promise.withResolvers<ReplyMessage>();
+  const { receive, activity, questions, replies } = harness({ fetchMessage: () => target.promise });
+  const lookup = receive({ id: "slow-reply", type: MessageType.Reply, reference: botReference, content: "More?" });
+  const mention = receive({ id: "late-mention" });
+  assert.deepEqual({ activity, replies }, { activity: [], replies: [] });
+  target.resolve(botMessage);
+  await Promise.all([lookup, mention]);
+  assert.deepEqual(questions.map(({ requestId }) => requestId), ["slow-reply"]);
+  assert.match(replies.find(({ target }) => target === "late-mention")?.options.content ?? "", /稍后/);
+});
+
+test("a cached Reply to another user is ignored before a mention in the same tick", async () => {
+  const { receive, questions, references, replies } = harness({
+    findCachedMessage: () => ({ ...botMessage, author: { id: "person" } }),
+  });
+  const ignored = receive({ id: "ignored", type: MessageType.Reply, reference: botReference, content: "More?" });
+  const mention = receive({ id: "mention" });
+  await Promise.all([ignored, mention]);
+  assert.deepEqual(references, []);
+  assert.deepEqual(questions.map(({ requestId }) => requestId), ["mention"]);
+  assert.deepEqual(replies.map(({ target }) => target), ["mention"]);
+});
+
+test("a later mention takes over the slot after a slow Reply is rejected", async () => {
+  const target = Promise.withResolvers<ReplyMessage>();
+  const { receive, activity, questions, replies } = harness({ fetchMessage: () => target.promise });
+  const ignored = receive({ id: "ignored", type: MessageType.Reply, reference: botReference, content: "More?" });
+  const mention = receive({ id: "mention" });
+  assert.deepEqual({ activity, replies }, { activity: [], replies: [] });
+  target.resolve({ ...botMessage, author: { id: "person" } });
+  await Promise.all([ignored, mention]);
+  assert.deepEqual(questions.map(({ requestId }) => requestId), ["mention"]);
+  assert.deepEqual(replies.map(({ target }) => target), ["mention"]);
+});
+
+test("a later mention can proceed after the five-second verification window expires", async ({ mock }) => {
+  const verification = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  mock.method(AbortSignal, "timeout", (ms: number) => ms === 5_000 ? verification.signal : nativeTimeout(ms));
+  const { receive, questions, replies } = harness({ fetchMessage: () => new Promise(() => {}) });
+  const ignored = receive({ id: "no-target", type: MessageType.Reply, reference: botReference, content: "More?" });
+  const mention = receive({ id: "mention" });
+  verification.abort();
+  await Promise.all([ignored, mention]);
+  assert.deepEqual(questions.map(({ requestId }) => requestId), ["mention"]);
+  assert.deepEqual(replies.map(({ target }) => target), ["mention"]);
 });
 
 test("a timed-out Durable request aborts the provider and holds the slot until generation ends", { timeout: 5000 }, async ({ mock, signal }) => {
@@ -231,10 +263,11 @@ test("a timed-out Durable request aborts the provider and holds the slot until g
   try {
     const { receive, activity, replies } = harness({ ask: (request) => agent.ask({
       ...request,
-      onCancellation: (stopped) => {
-        request.onCancellation?.(stopped);
+      onCancellation: (stop) => request.onCancellation?.(() => {
+        const stopped = stop();
         durableIdle.resolve(stopped);
-      },
+        return stopped;
+      }),
     }) });
     const first = receive({ id: "first" });
     const providerSignal = await untilAborted(signal, () => started.promise);
@@ -253,6 +286,7 @@ test("a timed-out Durable request aborts the provider and holds the slot until g
 
     releaseProvider.resolve();
     await durableIdle.promise;
+    await nextTurn();
     await receive({ id: "after-idle" });
     assert.equal(replies.at(-1)?.options.content, "Next answer");
     assert.equal(faux.state.callCount, 2);
@@ -260,6 +294,112 @@ test("a timed-out Durable request aborts the provider and holds the slot until g
     releaseProvider.resolve();
     await agent.close();
   }
+});
+
+function cancellationHarness(mock: MockTracker, stop: () => Promise<void>, shutdown = new AbortController()) {
+  const requestDeadline = new AbortController();
+  const foregroundDeadline = new AbortController();
+  const hardDeadline = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms === 90_000 && !requestDeadline.signal.aborted) return requestDeadline.signal;
+    if (ms === 10_000) return foregroundDeadline.signal;
+    if (ms === 300_000) return hardDeadline.signal;
+    if (ms === 1_000 || ms === 2_000 || ms === 4_000) {
+      const retry = new AbortController();
+      setTimeout(() => retry.abort(), ms).unref();
+      return retry.signal;
+    }
+    return nativeTimeout(ms);
+  });
+  const errors: unknown[] = [];
+  const bot = harness({
+    shutdown: shutdown.signal,
+    ask: async ({ requestId, signal, onCancellation }) => {
+      if (requestId === "first") {
+        requestDeadline.abort();
+        onCancellation?.(stop);
+        signal.throwIfAborted();
+      }
+      return "Answer";
+    },
+    onError: (error) => { errors.push(error); },
+  });
+  return { ...bot, errors, foregroundDeadline, hardDeadline };
+}
+
+test("a failed abort retries after one second and releases the slot when idle is confirmed", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const idle = Promise.withResolvers<void>();
+  let attempts = 0;
+  const { receive, errors, replies } = cancellationHarness(mock, async () => {
+    if (++attempts === 1) throw new Error("abort failed");
+    await idle.promise;
+  });
+  const first = receive({ id: "first" });
+  await nextTurn();
+  mock.timers.tick(999);
+  await nextTurn();
+  assert.equal(attempts, 1);
+  mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(attempts, 2);
+  await receive({ id: "before-idle" });
+  assert.match(replies.at(-1)?.options.content ?? "", /稍后/);
+  idle.resolve();
+  await first;
+  await receive({ id: "after-idle" });
+  assert.equal(replies.at(-1)?.options.content, "Answer");
+  assert.deepEqual(errors, []);
+});
+
+test("cancellation retries back off and release the slot once the five-minute limit expires", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  let attempts = 0;
+  const { receive, errors, replies, foregroundDeadline, hardDeadline } = cancellationHarness(mock, async () => {
+    if (++attempts < 3) throw new Error("abort failed");
+    await new Promise<void>(() => {});
+  });
+  const first = receive({ id: "first" });
+  await nextTurn();
+  foregroundDeadline.abort();
+  await first;
+  await receive({ id: "still-busy" });
+  assert.match(replies.at(-1)?.options.content ?? "", /稍后/);
+  assert.equal(attempts, 1);
+  mock.timers.tick(1_000);
+  await nextTurn();
+  assert.equal(attempts, 2);
+  mock.timers.tick(1_999);
+  await nextTurn();
+  assert.equal(attempts, 2);
+  mock.timers.tick(1);
+  await nextTurn();
+  assert.equal(attempts, 3);
+  hardDeadline.abort();
+  await nextTurn();
+  assert.deepEqual(errors.map((error) => (error as Error).name), ["QuestionCancellationTimeout"]);
+  await receive({ id: "after-hard-limit" });
+  assert.equal(replies.at(-1)?.options.content, "Answer");
+});
+
+test("shutdown ends cancellation tracking immediately and ignores the closing idle waiter rejection", async ({ mock }) => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const shutdown = new AbortController();
+  const idle = Promise.withResolvers<void>();
+  const stop = mock.fn(() => idle.promise);
+  const { receive, errors, hardDeadline } = cancellationHarness(mock, stop, shutdown);
+  const first = receive({ id: "first" });
+  await nextTurn();
+  assert.equal(stop.mock.callCount(), 1);
+  shutdown.abort();
+  await first;
+  idle.reject(new Error("storage closed"));
+  hardDeadline.abort();
+  mock.timers.tick(300_000);
+  await nextTurn();
+  assert.equal(stop.mock.callCount(), 1);
+  assert.deepEqual(errors, []);
 });
 
 test("sends long answers in order, replying to the preceding part to retain the chain", async () => {
@@ -444,7 +584,8 @@ test("legacy cleanup logs fetch and delete failures without throwing", async () 
   assert.deepEqual(failures, [fetchError, deleteError]);
 });
 
-test("derives a message SQLite path only once", () => {
+test("derives a message SQLite path only once and preserves the in-memory SQLite token", () => {
+  assert.equal(messageStatePath(":memory:"), ":memory:");
   assert.equal(messageStatePath("discord-ask.sqlite3"), "discord-ask.messages.sqlite3");
   assert.equal(messageStatePath("/state/custom.messages.sqlite3"), "/state/custom.messages.sqlite3");
   assert.equal(messageStatePath("/state/custom.sqlite3"), "/state/custom.messages.sqlite3");

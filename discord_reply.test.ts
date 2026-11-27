@@ -116,7 +116,7 @@ test("splits long plain answers at paragraph or line breaks before falling back 
 });
 
 test("does not split a surrogate pair at a hard boundary", () => {
-  const text = `${"a".repeat(1895)}😀${"b".repeat(100)}`;
+  const text = `${"a".repeat(1899)}😀${"b".repeat(100)}`;
   const parts = splitDiscordReply(text);
   assert.equal(parts.join(""), text);
   assert.ok(parts.every((part) => part.isWellFormed() && part.length <= 1900));
@@ -148,18 +148,53 @@ test("closes the final part of a split code block with no original closing fence
 });
 
 test("keeps the original closing fence in the first part when it fits", () => {
-  const code = `\`\`\`ts\n${"x".repeat(1890)}\`\`\`\n`;
   const prose = "y".repeat(200);
+  const code = `\`\`\`ts\n${"x".repeat(1889)}\n\`\`\`\n`;
   assert.deepEqual(splitDiscordReply(code + prose), [code, prose]);
+  const codeWithoutNewline = `\`\`\`ts\n${"x".repeat(1890)}\n\`\`\``;
+  assert.equal(codeWithoutNewline.length, 1900);
+  assert.deepEqual(splitDiscordReply(`${codeWithoutNewline}\n${prose}`), [codeWithoutNewline, `\n${prose}`]);
 });
 
-test("keeps an inline fence marker intact when it falls on a split boundary", () => {
-  const prose = "a".repeat(1895);
-  const code = `\`\`\`ts\n${"x".repeat(1800)}\`\`\``;
-  const answer = `${prose}${code} and ${"z".repeat(200)}`;
-  const parts = splitDiscordReply(answer);
-  assert.equal(parts[0], prose);
-  assert.ok(parts[1].startsWith(`${code} and `));
-  assert.ok(parts.every((part) => part.length <= 1900));
-  assert.equal(parts.join(""), answer);
+test("inline backticks are plain text even when they cross the length boundary", () => {
+  const content = `${"a".repeat(1898)}\`\`\`ts\n${"x".repeat(1800)}`;
+  const parts = splitDiscordReply(content);
+  assert.ok(parts.length > 1 && parts.every((part) => part.length <= 1900));
+  assert.equal(parts.join(""), content);
+});
+
+test("a string containing triple backticks does not close a fenced block", () => {
+  const opening = "```js\n";
+  const code = 'const marker = "```";\n' + "x".repeat(4200);
+  const closing = "\n```";
+  const parts = splitDiscordReply(opening + code + closing);
+  assert.equal(parts.length, 3);
+  assert.ok(parts.every((part) => part.startsWith(opening) && part.endsWith(closing) && part.length <= 1900));
+  assert.equal(parts.map((part) => part.slice(opening.length, -closing.length)).join(""), code);
+});
+
+test("a four-backtick fence stays open across nested three-backtick and tilde lines", () => {
+  const opening = "````md\n";
+  const code = "```\n~~~\n" + "x".repeat(4200) + "\n```\n";
+  const parts = splitDiscordReply(opening + code + "`````\n");
+  assert.ok(parts.length > 1 && parts.every((part) => part.startsWith(opening) && part.length <= 1900));
+  assert.ok(parts.slice(0, -1).every((part) => part.endsWith("\n````")));
+  assert.ok(parts.at(-1)?.endsWith("\n`````\n"));
+  assert.equal([...parts.join("\n").matchAll(/^```$/gm)].length, 2);
+});
+
+test("tilde fences reopen with the original indentation, marker and language", () => {
+  const opening = "  ~~~typescript\r\n";
+  const code = "x".repeat(4200);
+  const closing = "\n~~~";
+  const parts = splitDiscordReply(opening + code + closing);
+  assert.equal(parts.length, 3);
+  assert.ok(parts.every((part) => part.startsWith(opening) && part.endsWith(closing) && part.length <= 1900));
+  assert.equal(parts.map((part) => part.slice(opening.length, -closing.length)).join(""), code);
+});
+
+test("short answers are preserved verbatim even with a dangling code fence", () => {
+  for (const content of ["~~~typescript\ncode  ", "```js\r\ncode\r\n```\r\n", 'const marker = "```";', "  \n"]) {
+    assert.deepEqual(splitDiscordReply(content), [content]);
+  }
 });

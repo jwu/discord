@@ -96,11 +96,14 @@ test("message requests deduplicate across restart and keep messages and users se
   }
 });
 
-test("stores independent keyed session documents and reuses an existing root mapping", async () => {
+test("stores independent keyed sessions and replaces a missing legacy conversation without affecting other keys", async ({ mock }) => {
   const directory = await mkdtemp(join(tmpdir(), "discord-session-index-"));
   const statePath = join(directory, "agent.sqlite3");
   const legacySession = "guild:channel:user:scope:legacy";
+  const missingSession = "guild:channel:user:scope:missing";
+  const missingId = 100_000 as ConversationId;
   const newSession = "guild:channel:user:scope:new";
+  const warn = mock.method(console, "warn", () => {});
   const legacyIndex = defineDoc<Record<string, ConversationId>>({
     kind: "discord.ask-conversations", version: 1, scope: "conversation", history: "latest", fork: "initial",
     initial: () => ({}), checkpointWhen: () => false,
@@ -115,22 +118,27 @@ test("stores independent keyed session documents and reuses an existing root map
         const index = await tx.doc(legacyIndex, root.id);
         const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
         index[legacySession] = id;
+        index[missingSession] = missingId;
         return id;
       }, BACKGROUND_CONTEXT);
     } finally {
       await harness.close(BACKGROUND_CONTEXT);
     }
 
-    await withAgent(statePath, [fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
+    await withAgent(statePath, [fauxAssistantMessage("Recovered"), fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
       const request = {
         question: "What changed?",
         snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
         replyHistory: [],
         signal: AbortSignal.timeout(10_000),
       };
+      assert.equal(await agent.ask({ ...request, sessionKey: missingSession, requestId: "missing" }), "Recovered");
       assert.equal(await agent.ask({ ...request, sessionKey: legacySession, requestId: "legacy" }), "Existing");
       assert.equal(await agent.ask({ ...request, sessionKey: newSession, requestId: "new" }), "New");
+      assert.equal(await agent.ask({ ...request, sessionKey: missingSession, requestId: "missing" }), "Recovered");
     });
+    assert.equal(warn.mock.callCount(), 1);
+    assert.ok(String(warn.mock.calls[0].arguments[0]).includes(missingSession));
 
     const db = new DatabaseSync(statePath, { readOnly: true });
     try {
@@ -140,9 +148,11 @@ test("stores independent keyed session documents and reuses an existing root map
         WHERE documents.kind = ? AND documents.family = 1
         ORDER BY documents.key_value
       `).all(JSON.stringify("discord.session-conversation"));
-      assert.deepEqual(rows.map(({ key }) => key), [legacySession, newSession]);
-      assert.deepEqual(JSON.parse(String(rows[0].content)), { id: previousId });
-      assert.notEqual(JSON.parse(String(rows[1].content)).id, previousId);
+      assert.deepEqual(rows.map(({ key }) => key), [legacySession, missingSession, newSession]);
+      const ids = rows.map(({ content }) => JSON.parse(String(content)).id);
+      assert.equal(ids[0], previousId);
+      assert.ok(!ids.includes(missingId));
+      assert.equal(new Set(ids).size, 3);
     } finally {
       db.close();
     }
