@@ -9,7 +9,10 @@ import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { checkSettings } from "../check_settings.ts";
-import { migrateFeed } from "../migrate_feed.ts";
+import { channelScopedFeedTables, migrateFeed } from "../migrate_feed.ts";
+import type { ProjectEvent } from "../project_agent.ts";
+import { projectChannels } from "../project_channels.ts";
+import { openProjectFeed } from "../project_feed.ts";
 import { deploy, openPrivateSettings, parseDeployArgs } from "./deploy.ts";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -142,7 +145,7 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
     mark("local-id", oldId);
     mark("container-image", oldId);
   }
-  const start = (mode: string, settings: typeof validSettings) => {
+  const start = (mode: string, settings: unknown) => {
     const child = spawn("/bin/bash", [script, mode, checkout, mode === "rollback" ? "" : "v1.2.3"], {
       detached: true,
       env: { ...process.env, HOME: home, PATH: `${path}:/usr/bin:/bin`, XDG_CONFIG_HOME: "", XDG_DATA_HOME: "", STUB_ROOT: root, STUB_REPO: repo },
@@ -162,7 +165,7 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
     });
     return { child, result };
   };
-  const run = (mode = "deploy", settings = validSettings) => start(mode, settings).result;
+  const run = (mode = "deploy", settings: unknown = validSettings) => start(mode, settings).result;
   const pointer = (key: string) => readFileSync(join(releases, "active"), "utf8").split("\n").find((line) => line.startsWith(`${key} `))!.split(" ")[1];
   return { releases, files, database, mark, read, unmark, start, run, pointer };
 }
@@ -262,6 +265,145 @@ test("first deployment migrates tagged pending items to separate channel databas
   assert.deepEqual(readFeed(source).pending, ["pending-a", "pending-b", "pending-removed"]);
 });
 
+test("deployment isolates immediate and digest data from a shared production feed", async (context) => {
+  const env = fixture(context);
+  const directory = dirname(env.database[0]);
+  const source = join(directory, "github-discord.sqlite3");
+  const projectRepo = "sample/repo";
+  const at = "2026-01-01T00:00:00Z";
+  const start = Date.parse(at);
+  const signal = new AbortController().signal;
+  const subscriptions = { repos: [projectRepo], events: { push: null, issues: 60, pull_request: 120 } };
+  const allChannels = [channelA, channelB, removedChannel];
+  const legacySubscriptions = join(directory, "legacy-channels.json");
+  writeFileSync(legacySubscriptions, JSON.stringify(Object.fromEntries(allChannels.map((channel) => [channel, subscriptions]))));
+  const candidate = { ...validSettings, DISCORD_CHANNEL_REPOS: { [channelA]: subscriptions, [channelB]: subscriptions } };
+  const snapshot = (events: ProjectEvent[] = []) => ({ fetchedAt: at, repositories: [{ repo: projectRepo, events }] });
+  const marker = (channel: string) => `private-feed-payload-${channel}`;
+  let now = start;
+  for (const channelId of allChannels) {
+    now = start;
+    const subscription = projectChannels({
+      STATE_PATH: source, DISCORD_CHANNEL_ID: channelId, DISCORD_CHANNEL_REPOS_FILE: legacySubscriptions,
+    }).get(channelId)!;
+    assert.equal(subscription.feedStatePath, source);
+    let digestAttempts = 0;
+    const feed = openProjectFeed({
+      ...subscription, statePath: source, channelId, now: () => now,
+      summarize: async () => `${marker(channelId)} immediate`,
+      summarizeDigest: async () => digestAttempts++ === 0 ? null : `${marker(channelId)} attempted digest`,
+      publish: async () => { throw new Error("delivery outcome unknown"); },
+      onError() {},
+    });
+    try {
+      await feed.tick(snapshot(), signal);
+      const events: ProjectEvent["type"][] = ["PushEvent", "IssuesEvent", "IssuesEvent", "PullRequestEvent"];
+      await feed.tick(snapshot(events.map((type, index) => ({
+        id: `${channelId}-${index}`, type, at, action: "opened", title: marker(channelId), url: "https://github.com/sample/repo",
+      }))), signal);
+      now = start + 60_000;
+      await feed.tick(snapshot(), signal);
+      await feed.tick(snapshot(), signal);
+    } finally {
+      feed.close();
+    }
+  }
+
+  const windowsFor = (db: DatabaseSync, channel: string) => db.prepare("SELECT * FROM digest_windows WHERE channel_id = ? ORDER BY id").all(channel);
+  const eventsFor = (db: DatabaseSync, channel: string) => db.prepare(`
+    SELECT e.* FROM digest_events e JOIN digest_windows w ON w.id = e.window_id WHERE w.channel_id = ? ORDER BY e.rowid
+  `).all(channel);
+  const expected = new Map(allChannels.map((channel) => {
+    using db = new DatabaseSync(source, { readOnly: true });
+    const [pending] = db.prepare("SELECT * FROM pending_announcements WHERE channel_id = ?").all(channel);
+    return [channel, { pending, windows: windowsFor(db, channel), events: eventsFor(db, channel) }];
+  }));
+  const original = readFileSync(source);
+  const result = await env.run("deploy", candidate);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(existsSync(join(directory, `github-discord.${removedChannel}.sqlite3`)), false);
+  assert.deepEqual(readFileSync(source), original);
+  for (const channel of allChannels) assert.doesNotMatch(result.stdout + result.stderr, new RegExp(marker(channel)));
+  for (const [channelId, subscription] of projectChannels({ STATE_PATH: source }, candidate.DISCORD_CHANNEL_REPOS)) {
+    assert.match(result.stdout, new RegExp(`频道 ${channelId} 的定时汇总保留 2 个窗口、3 条事件，跳过 4 个窗口、6 条事件`));
+    const path = subscription.feedStatePath;
+    const bytes = readFileSync(path);
+    for (const channel of allChannels) assert.equal(bytes.includes(marker(channel)), channel === channelId);
+    const { pending, windows, events } = expected.get(channelId)!;
+    const attempted = windows.find(({ event_type }) => event_type === "IssuesEvent")!;
+    const waiting = windows.find(({ event_type }) => event_type === "PullRequestEvent")!;
+    assert.equal(pending.sending, 1);
+    assert.ok(typeof pending.nonce === "string");
+    assert.equal(attempted.sealed, 1);
+    assert.equal(attempted.attempt, 1);
+    assert.ok(typeof attempted.nonce === "string");
+    assert.equal(waiting.due_at, start + 120_000);
+    assert.equal(waiting.nonce, null);
+    {
+      using db = new DatabaseSync(path, { readOnly: true });
+      assert.deepEqual(db.prepare("SELECT * FROM pending_announcements").all(), [pending]);
+      assert.deepEqual(db.prepare("SELECT * FROM digest_windows ORDER BY id").all(), windows);
+      assert.deepEqual(db.prepare("SELECT * FROM digest_events ORDER BY rowid").all(), events);
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check(digest_events)").all(), []);
+    }
+
+    const published: { content: string; nonce: string }[] = [];
+    now = start + 119_999;
+    const feed = openProjectFeed({
+      ...subscription, statePath: path, channelId, now: () => now,
+      summarize: async () => assert.fail("already attempted immediate announcement must reuse its summary"),
+      summarizeDigest: async ({ events }) => {
+        assert.deepEqual(events.map(({ event }) => event.title), [marker(channelId)]);
+        return `${marker(channelId)} scheduled digest`;
+      },
+      publish: async (message) => { published.push(message); },
+      onError: (kind, reason) => assert.fail(`${kind}: ${reason}`),
+    });
+    try {
+      await feed.tick(snapshot(), signal);
+      assert.deepEqual(published, [
+        { content: pending.content, nonce: pending.nonce },
+        { content: attempted.content, nonce: attempted.nonce },
+      ]);
+      now++;
+      await feed.tick(snapshot(), signal);
+      assert.equal(published.length, 3);
+      assert.equal(published[2].content, `${marker(channelId)} scheduled digest`);
+    } finally {
+      feed.close();
+    }
+  }
+});
+
+test("the feed migration lists every channel-owned table in the production schema", (context) => {
+  const path = join(tempDir(context), "feed.sqlite3");
+  openProjectFeed({
+    statePath: path, channelId: channelA, repos: [], summarize: async () => null, publish: async () => {}, onError() {},
+  }).close();
+  using db = new DatabaseSync(path, { readOnly: true });
+  const tables = db.prepare(`
+    SELECT s.name FROM sqlite_schema s WHERE s.type = 'table'
+    AND EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name = 'channel_id') ORDER BY s.name
+  `).all();
+  assert.deepEqual(tables.map(({ name }) => name), [...channelScopedFeedTables].sort());
+});
+
+test("migration refuses to publish a copy with an orphan digest event", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  openProjectFeed({
+    statePath: source, channelId: channelA, repos: [], summarize: async () => null, publish: async () => {}, onError() {},
+  }).close();
+  {
+    using db = new DatabaseSync(source, { enableForeignKeyConstraints: false });
+    db.exec("INSERT INTO digest_events (window_id, repo, event) VALUES (99, 'sample/repo', '{}')");
+  }
+  await assert.rejects(migrateFeed(settings, 0n, directory), /没有关联窗口的汇总事件/);
+  assert.deepEqual(readdirSync(directory).sort(), ["fake-config", "github-discord.sqlite3"]);
+});
+
 test("migration retains baseline-only history, discards unroutable queues, and skips existing channel databases", async (context) => {
   for (const schema of ["base", "unrouted"] as const) {
     const directory = tempDir(context);
@@ -276,8 +418,12 @@ test("migration retains baseline-only history, discards unroutable queues, and s
     const newFeed = join(directory, `github-discord.${channelB}.sqlite3`);
     assert.deepEqual(readFeed(newFeed), { repositories: ["sample/repo"], seen: ["seen-a", "seen-b"], pending: [] });
     const db = new DatabaseSync(newFeed);
-    db.exec("INSERT INTO seen VALUES ('newer')");
-    db.close();
+    try {
+      assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('digest_windows', 'digest_events')").all(), []);
+      db.exec("INSERT INTO seen VALUES ('newer')");
+    } finally {
+      db.close();
+    }
     await migrateFeed(settings, 0n, directory);
     assert.deepEqual(readFeed(newFeed).seen, ["newer", "seen-a", "seen-b"]);
   }

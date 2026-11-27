@@ -14,6 +14,12 @@ function statIfPresent(path: string) {
 
 class FeedMigrationError extends Error {}
 
+// Add every new table with channel_id here. Tables owned through a parent must cascade on its deletion.
+// In particular, digest_events follows digest_windows via window_id ON DELETE CASCADE.
+export const channelScopedFeedTables = ["pending_announcements", "digest_windows"] as const;
+
+type DigestCounts = { windows: number; events: number };
+
 function stateFilePath(directory: string, path: string) {
   const file = posix.join(directory, posix.relative("/state", path));
   for (let parent = posix.dirname(file); parent !== directory; parent = posix.dirname(parent)) {
@@ -45,11 +51,31 @@ function countHistory(db: DatabaseSync) {
   return ["repositories", "seen"].map((table) => db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n);
 }
 
-function checkFeedCopy(db: DatabaseSync, historyCounts: ReturnType<typeof countHistory>) {
+function countDigests(db: DatabaseSync): DigestCounts {
+  const counts = db.prepare(`
+    SELECT (SELECT count(*) FROM digest_windows) AS windows, (SELECT count(*) FROM digest_events) AS events
+  `).get()!;
+  return { windows: Number(counts.windows), events: Number(counts.events) };
+}
+
+function checkFeedCopy(
+  db: DatabaseSync, historyCounts: ReturnType<typeof countHistory>, channelId: string,
+  channelTables: readonly (typeof channelScopedFeedTables)[number][],
+) {
   const checked = db.prepare("PRAGMA quick_check").all();
   if (checked.length !== 1 || checked[0].quick_check !== "ok") throw new FeedMigrationError("播报库副本未通过 quick_check");
   if (countHistory(db).some((count, index) => count !== historyCounts[index])) {
     throw new FeedMigrationError("播报库副本的仓库基线或已见事件计数不一致");
+  }
+  for (const table of channelTables) {
+    if (db.prepare(`SELECT 1 FROM ${table} WHERE channel_id IS NOT ? LIMIT 1`).get(channelId)) {
+      throw new FeedMigrationError(`播报库副本的 ${table} 包含其他频道的记录`);
+    }
+  }
+  if (channelTables.includes("digest_windows") && db.prepare(`
+    SELECT 1 FROM digest_events WHERE NOT EXISTS (SELECT 1 FROM digest_windows WHERE id = digest_events.window_id) LIMIT 1
+  `).get()) {
+    throw new FeedMigrationError("播报库副本包含没有关联窗口的汇总事件");
   }
 }
 
@@ -106,13 +132,21 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
 
   const stage = mkdtempSync(posix.join(directory, ".feed-migration."));
   try {
-    const copies: { copy: string; target: string; channelId: string; pendingCount: number }[] = [];
+    const copies: { copy: string; target: string; channelId: string; pendingCount: number; digests?: DigestCounts }[] = [];
     let source: DatabaseSync | undefined;
+    let sharedDigests: DigestCounts | undefined;
     try {
       source = new DatabaseSync(shared, { readOnly: true });
       const historyCounts = countHistory(source);
       const queueColumns = new Set(source.prepare("PRAGMA table_info(pending_announcements)").all().map(({ name }) => name));
-      const hasChannel = queueColumns.has("channel_id");
+      const hasChannelColumn = source.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'channel_id'");
+      const channelTables = channelScopedFeedTables.filter((table) => hasChannelColumn.get(table));
+      const hasChannel = channelTables.includes("pending_announcements");
+      const digestTableCount = source.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table' AND name IN ('digest_windows', 'digest_events')").get()?.n;
+      if (digestTableCount) {
+        if (digestTableCount !== 2 || !channelTables.includes("digest_windows")) throw new FeedMigrationError("共享播报库的汇总表不完整");
+        sharedDigests = countDigests(source);
+      }
       if (hasChannel) {
         for (const { channel_id: channelId, n } of source.prepare("SELECT channel_id, count(*) AS n FROM pending_announcements GROUP BY channel_id").all()) {
           if (typeof channelId === "string" && channels.has(channelId)) continue;
@@ -133,20 +167,13 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
         const filtered = posix.join(stage, "filtered.sqlite3");
         const copy = posix.join(stage, `${channelId}.sqlite3`);
         await backup(source, filtered);
-        const db = new DatabaseSync(filtered);
-        let pendingCount = 0;
+        const db = new DatabaseSync(filtered, { enableForeignKeyConstraints: true });
         try {
           if (db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode !== "delete") {
             throw new FeedMigrationError("无法将播报库副本切换到 DELETE 日志模式");
           }
-          if (queueColumns.size) {
-            if (hasChannel) {
-              db.prepare("DELETE FROM pending_announcements WHERE channel_id IS NOT ?").run(channelId);
-              pendingCount = Number(db.prepare("SELECT count(*) AS n FROM pending_announcements").get()?.n);
-            } else {
-              db.exec("DROP TABLE pending_announcements");
-            }
-          }
+          for (const table of channelTables) db.prepare(`DELETE FROM ${table} WHERE channel_id IS NOT ?`).run(channelId);
+          if (queueColumns.size && !hasChannel) db.exec("DROP TABLE pending_announcements");
           // Rebuild onto the state filesystem so removed queue content cannot remain on free pages.
           db.prepare("VACUUM INTO ?").run(copy);
         } finally {
@@ -156,11 +183,13 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
         // SQLite can skip CHECK constraints during quick_check on a read-only connection.
         const rebuilt = new DatabaseSync(copy);
         try {
-          checkFeedCopy(rebuilt, historyCounts);
+          checkFeedCopy(rebuilt, historyCounts, channelId, channelTables);
+          const pendingCount = hasChannel ? Number(rebuilt.prepare("SELECT count(*) AS n FROM pending_announcements").get()?.n) : 0;
+          const digests = sharedDigests && countDigests(rebuilt);
+          copies.push({ copy, target, channelId, pendingCount, digests });
         } finally {
           rebuilt.close();
         }
-        copies.push({ copy, target, channelId, pendingCount });
       }
     } finally {
       try {
@@ -171,8 +200,11 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
     }
 
     publishCopies(copies);
-    for (const { channelId, pendingCount } of copies) {
+    for (const { channelId, pendingCount, digests } of copies) {
       console.log(`已迁移频道 ${channelId} 的播报库，保留 ${pendingCount} 项待发播报`);
+      if (sharedDigests && digests) {
+        console.log(`频道 ${channelId} 的定时汇总保留 ${digests.windows} 个窗口、${digests.events} 条事件，跳过 ${sharedDigests.windows - digests.windows} 个窗口、${sharedDigests.events - digests.events} 条事件`);
+      }
     }
   } finally {
     rmSync(stage, { recursive: true, force: true });
