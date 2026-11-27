@@ -9,7 +9,8 @@
     "start": "node discord_bot.ts",
     "ask": "npm start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test project_agent.test.ts"
+    "test": "node --test bot_configuration.test.ts project_agent.test.ts project_digest.test.ts discord_delivery.test.ts discord_mention.test.ts discord_reply.test.ts deploy/deploy.test.ts",
+    "deploy": "node deploy/deploy.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.6.1",
