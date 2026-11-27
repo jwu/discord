@@ -28,11 +28,19 @@ private_settings() {
   [[ -f "$1" && ! -L "$1" && $(stat -c '%u:%a' -- "$1") == "$uid:600" ]]
 }
 
+check_shared_dir() {
+  local permissions
+  permissions=$(stat -Lc '%a' -- "$1") || fail "无法读取目录权限：$1"
+  (( (8#$permissions & 0022) == 0 || (8#$permissions & 01000) != 0 )) ||
+    fail "拒绝使用组或其他用户可写且未设置 sticky 位的目录：$1"
+}
+
 check_dir() {
   local dir=$1
   if [[ -e "$dir" || -L "$dir" ]]; then
     [[ -d "$dir" && ! -L "$dir" && -O "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] ||
       fail "目录不可由部署用户安全写入：$dir"
+    check_shared_dir "$dir"
   fi
   if [[ "$dir" != "$HOME" ]]; then check_dir "${dir%/*}"; fi
 }
@@ -45,9 +53,29 @@ check_state() {
   fi
 }
 
+live_settings_is_private() {
+  local path=${live_files[0]}
+  check_dir "${path%/*}"
+  if [[ -e "$path" || -L "$path" ]]; then
+    private_settings "$path" || fail '当前配置必须是部署用户拥有的 0600 普通文件'
+  fi
+}
+
+require_state_space() {
+  local source=$1 destination=$2 size available required
+  size=$(du -sb -- "$source") || fail "无法计算状态目录大小：$source"
+  size=${size%%[[:space:]]*}
+  available=$(df -B1 --output=avail -- "$destination") || fail "无法查询文件系统可用空间：$destination"
+  available=${available##*$'\n'}
+  available=${available//[[:space:]]/}
+  [[ "$size" =~ ^[0-9]+$ && "$available" =~ ^[0-9]+$ ]] || fail '文件系统空间统计格式无效'
+  required=$((2 * 10#$size + 16 * 1024 * 1024))
+  (( 10#$available >= required )) || fail "状态复制空间不足：$destination 可用 $available 字节，需要 $required 字节"
+}
+
 preflight() {
-  local cmd arch rootless release_ready origin path
-  for cmd in uname id podman loginctl systemctl node git flock stat find mktemp date cat cp cmp install mkdir mv rm grep sleep; do
+  local cmd arch rootless log_driver release_ready origin path backup_destination home_parent
+  for cmd in uname id podman loginctl systemctl node git flock stat find mktemp date cat cp cmp du df install mkdir mv rm grep sleep; do
     command -v "$cmd" >/dev/null || fail "目标机缺少命令：$cmd"
   done
   if [[ "$mode" != rollback ]]; then command -v gh >/dev/null || fail '目标机缺少 gh'; fi
@@ -58,6 +86,11 @@ preflight() {
   uid=$(id -u)
   rootless=$(podman info --format '{{.Host.Security.Rootless}}') || fail '无法读取目标机 Podman 信息'
   [[ "$uid" != 0 && "$rootless" == true ]] || fail '请使用 rootless Podman 的部署用户'
+  log_driver=$(podman info --format '{{.Host.LogDriver}}') || fail '无法查询 Podman 日志驱动'
+  case "$log_driver" in
+    journald|k8s-file) ;;
+    *) fail "Podman 日志驱动不支持回读，需要 journald 或 k8s-file：$log_driver" ;;
+  esac
   [[ $(loginctl show-user "$uid" --property=Linger --value) == yes ]] || fail '部署用户必须启用 systemd linger'
   systemctl --user show --property=Version --value >/dev/null || fail '无法连接用户级 systemd'
   node -e 'const fs = require("node:fs"); fs.accessSync("/usr/bin/node", fs.constants.X_OK)' >/dev/null 2>&1 ||
@@ -73,16 +106,28 @@ preflight() {
   ' >/dev/null 2>&1 || fail '代理 127.0.0.1:7890 或 Magpie 127.0.0.1:3425 不可连接'
   [[ ${XDG_CONFIG_HOME:-$config_dir} == "$config_dir" && ${XDG_DATA_HOME:-$HOME/.local/share} == "$HOME/.local/share" ]] ||
     fail '目标机必须使用 Quadlet 单元所依赖的默认 XDG 配置和数据目录'
+  home_parent=$HOME
+  while [[ "$home_parent" != / ]]; do
+    home_parent=${home_parent%/*}
+    home_parent=${home_parent:-/}
+    check_shared_dir "$home_parent"
+  done
   check_dir "$state_dir"
   check_dir "$releases"
   if [[ -d "$releases" && $(stat -c '%a' -- "$releases") != 700 ]]; then fail '发布记录目录必须是 0700'; fi
-  for path in "${live_files[@]}"; do
+  live_settings_is_private
+  for path in "${live_files[@]:1}"; do
     check_dir "${path%/*}"
     if [[ -e "$path" || -L "$path" ]]; then
       [[ -f "$path" && ! -L "$path" && -O "$path" && -r "$path" ]] || fail "部署文件不可安全读取：$path"
     fi
   done
   check_state
+  if [[ -d "$state_dir" ]]; then
+    backup_destination=$releases
+    if [[ ! -d "$backup_destination" ]]; then backup_destination=${releases%/*}; fi
+    require_state_space "$state_dir" "$backup_destination"
+  fi
   read_live_image
   [[ -d "$checkout" && $(git -C "$checkout" rev-parse --show-toplevel) == "$(cd "$checkout" && pwd -P)" ]] ||
     fail '目标路径必须是 Git checkout 的根目录'
@@ -118,19 +163,20 @@ read_pointers() {
 }
 
 prepare_candidate() {
-  cat <&8 > "$stage/settings.json"
+  cat <&8 8<&- > "$stage/settings.json"
   exec 8<&-
+  check_dir "$stage"
   private_settings "$stage/settings.json" || fail '目标机暂存配置必须是部署用户拥有的 0600 普通文件'
-  git -C "$checkout" fetch origin tag "$tag"
-  git -C "$checkout" worktree add --detach "$worktree" "refs/tags/$tag"
+  git -C "$checkout" fetch origin tag "$tag" || fail '无法拉取 Release tag'
+  git -C "$checkout" worktree add --detach "$worktree" "refs/tags/$tag" || fail '无法创建 Release worktree'
   HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 \
   http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 \
-    podman build --network=host --layers --iidfile "$stage/image-id" -f "$worktree/Containerfile" "$worktree"
+    podman build --network=host --layers --iidfile "$stage/image-id" -f "$worktree/Containerfile" "$worktree" || fail '候选镜像构建失败'
   IFS= read -r candidate_id < "$stage/image-id" || [[ -n "$candidate_id" ]]
   [[ -n "$candidate_id" ]] || fail '候选镜像缺少镜像 ID'
   candidate_id=$(podman image inspect --format '{{.Id}}' "$candidate_id")
   # keep-id also warms up the rootless user namespace before the switch.
-  podman run --rm --network none --userns keep-id --read-only --entrypoint node \
+  podman run --rm --network none --userns keep-id --read-only --log-driver=none --entrypoint node \
     -v "$stage/settings.json:/run/discord-bot/settings.json:ro" "$candidate_id" \
     /app/check_settings.ts /run/discord-bot/settings.json >/dev/null 2>&1 || fail '候选镜像配置校验失败'
 }
@@ -225,7 +271,9 @@ apply_files() {
     if [[ -f "$record/${record_files[index]}" ]]; then
       dir=${dest%/*}
       if [[ ! -d "$dir" ]]; then mkdir -p -m 0700 -- "$dir"; fi
-      temporary=$(mktemp "$dir/.discord-deploy.XXXXXX")
+      check_dir "$dir"
+      temporary="$dir/$install_temp_name"
+      (set -C; : > "$temporary")
       permissions=0644
       if [[ "$index" == 0 ]]; then permissions=0600; fi
       if ! install -m "$permissions" -- "$record/${record_files[index]}" "$temporary" || ! mv -Tf -- "$temporary" "$dest"; then
@@ -242,6 +290,7 @@ apply_files() {
 restore_state() {
   local record=$1 moved=false
   if [[ ! -d "$record/state" && ! -d "$state_dir" ]]; then return; fi
+  if [[ -d "$record/state" ]]; then require_state_space "$record/state" "${state_dir%/*}"; fi
   # Stage on the same filesystem as the live state for directory renames.
   state_stage=$(mktemp -d "${state_dir%/*}/.discord-state.XXXXXX")
   if [[ -d "$record/state" ]]; then cp -a -- "$record/state" "$state_stage/restored"; fi
@@ -262,7 +311,7 @@ reset_start_limit() {
 }
 
 healthy_start() {
-  local invocation current restarts container check steady=0
+  local invocation current restarts container check steady=0 log_status
   reset_start_limit "$bot"
   systemctl --user start "$bot"
   invocation=$(systemctl --user show --property=InvocationID --value "$bot")
@@ -280,6 +329,9 @@ healthy_start() {
       grep -Ex 'discord-project-bot ready|已在服务器 [0-9]{17,20} 注册 /ask，播报及问答频道为 [0-9]{17,20}(, [0-9]{17,20})*' >/dev/null; then
       steady=$((steady + 1))
       if ((steady == 6)); then return 0; fi
+    else
+      log_status=("${PIPESTATUS[@]}")
+      [[ ${log_status[0]} == 0 && ${log_status[1]} == 1 ]] || fail '无法读取日志：无法获取本次 Bot 容器的日志'
     fi
     if ((check < 60)); then sleep 2; fi
   done
@@ -312,11 +364,22 @@ recover() {
   fi
 }
 
+remove_install_temps() {
+  local dest
+  if [[ -z ${install_temp_name:-} ]]; then return; fi
+  for dest in "${live_files[@]}"; do
+    rm -f -- "${dest%/*}/$install_temp_name" || true
+  done
+}
+
 cleanup() {
   local status=$? recovery_status=0
   trap - EXIT
   trap '' HUP INT TERM PIPE
   set +e
+  exec 8<&-
+  if ((status != 0)); then status=1; fi
+  remove_install_temps
   if "$switching" && ! grep -Fx "current ${candidate##*/}" "$releases/active" >/dev/null 2>&1; then
     printf '切换或健康检查失败，开始恢复原部署。\n' >&2
     local recovery_log=$before/recovery.log
@@ -338,30 +401,44 @@ cleanup() {
       status=3
     fi
   fi
+  remove_install_temps
+  if [[ -n ${pointers:-} ]]; then rm -f -- "$pointers"; fi
   if [[ -d "$worktree" ]]; then
     git -C "$checkout" worktree remove --force "$worktree" || printf '请检查未能移除的临时 worktree：%s\n' "$worktree" >&2
   fi
-  rm -rf -- "$stage"
+  if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
   exit "$status"
 }
 
-case "$mode" in deploy|dry-run|rollback) ;; *) fail '未知部署模式' ;; esac
-preflight
-mkdir -p -m 0700 -- "$releases"
-exec 9>> "$releases/.lock"
-flock -n 9 || { printf '已有部署或回滚操作持有锁\n' >&2; exit 75; }
-read_pointers
-stage=$(mktemp -d /tmp/discord-bot-deploy.XXXXXX)
-worktree=$stage/worktree
+stage=
+worktree=
 switching=false
 installing=false
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+trap 'fail "收到 HUP，部署中断"' HUP
+trap 'fail "收到 INT，部署中断"' INT
+trap 'fail "收到 TERM，部署中断"' TERM
+case "$mode" in deploy|dry-run|rollback) ;; *) fail '未知部署模式' ;; esac
+preflight 8<&-
+mkdir -p -m 0700 -- "$releases" 8<&-
+{ exec 9>> "$releases/.lock"; } 8<&-
+flock -n -E 75 9 8<&- || {
+  if (( $? != 75 )); then fail '无法获取部署锁'; fi
+  trap - EXIT
+  printf '已有部署或回滚操作持有锁\n' >&2
+  exit 75
+}
+read_pointers 8<&-
+stage=$(mktemp -d "$releases/.stage.XXXXXX" 8<&-)
+worktree=$stage/worktree
+install_temp_name=.discord-deploy.${stage##*.}
 
 if [[ "$mode" == rollback ]]; then
+  exec 8<&-
   [[ "$previous_name" != - ]] || fail '没有可手动恢复的上一套部署'
   target=$releases/$previous_name
   complete_record "$target" || fail '上一套发布记录不完整'
+  if [[ -d "$target/state" ]]; then require_state_space "$target/state" "${state_dir%/*}"; fi
   tag=$(< "$target/tag")
   candidate_id=$(< "$target/image-id")
   podman image exists "$candidate_id" || fail '上一套部署的镜像不可用'
@@ -375,11 +452,13 @@ fi
 
 # Recheck under the lock before capturing the live release.
 read_live_image
+live_settings_is_private
 candidate=$(new_record "$tag")
 if [[ "$mode" == rollback ]]; then
   for file in "${record_files[@]}"; do install -m 0600 -- "$target/$file" "$candidate/$file"; done
 else
   install -m 0600 -- "$stage/settings.json" "$candidate/settings.json"
+  rm -f -- "$stage/settings.json"
   for file in "${record_files[@]:1}"; do install -m 0600 -- "$worktree/deploy/$file" "$candidate/$file"; done
 fi
 private_settings "$candidate/settings.json" || fail '候选发布记录中的配置权限无效'
@@ -397,7 +476,10 @@ fi
 switching=true
 stop_unit "$bot"
 check_state
-if [[ -d "$state_dir" ]]; then cp -a -- "$state_dir" "$before/state"; fi
+if [[ -d "$state_dir" ]]; then
+  require_state_space "$state_dir" "$before"
+  cp -a -- "$state_dir" "$before/state"
+fi
 installing=true
 if [[ "$mode" == rollback ]]; then restore_state "$target"; fi
 if [[ ! -d "$state_dir" ]]; then mkdir -p -m 0700 -- "$state_dir"; fi
@@ -411,7 +493,7 @@ healthy_start
 if [[ "$mode" == deploy ]]; then podman tag "$candidate_id" "$image:$tag"; fi
 
 # Both pointers change in one rename, after the candidate is healthy.
-pointers=$(mktemp "$releases/.active.XXXXXX")
+pointers=$stage/active
 printf 'current %s\nprevious %s\n' "${candidate##*/}" "$next_previous" > "$pointers"
 mv -Tf -- "$pointers" "$releases/active"
 switching=false

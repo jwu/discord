@@ -27,7 +27,16 @@ switch (command) {
   case "stat": {
     const stat = statSync(args.at(-1));
     const mode = (stat.mode & 0o7777).toString(8);
-    output(args[1] === "%a" ? mode : `${stat.uid || 1000}:${mode}`);
+    const owner = args.at(-1).endsWith("/settings.json") && read("foreign-settings-owner") ? 65534 : stat.uid || 1000;
+    output(args[1] === "%a" ? mode : `${owner}:${mode}`);
+    break;
+  }
+  case "du": output(`1024\t${args.at(-1)}`); break;
+  case "df": {
+    const destination = args.at(-1);
+    const low = read("low-disk") || (read("low-backup-disk") && destination.startsWith(`${releases}/`)) ||
+      (read("low-restore-disk") && destination === join(state, ".."));
+    output(`Avail\n${low ? "1024" : "50000000"}`);
     break;
   }
   case "mv": {
@@ -35,6 +44,11 @@ switch (command) {
     if (read("fail-install") && args.at(-1).endsWith("/discord-bot-egress.service")) {
       remove("fail-install");
       process.exit(1);
+    }
+    if (read("fail-pointers") && args.at(-1) === join(releases, "active")) process.exit(42);
+    if (read("hold-settings-rename") && args.at(-1).endsWith("/settings.json")) {
+      write("settings-temp", args.at(-2));
+      while (read("hold-settings-rename")) await new Promise((resolve) => setTimeout(resolve, 20));
     }
     const result = spawnSync("/bin/mv", args.map((arg) => arg === "-Tf" ? "-f" : arg).filter((arg) => arg !== "-T"), { stdio: "inherit" });
     process.exitCode = result.status ?? 1;
@@ -45,7 +59,7 @@ switch (command) {
     if (existsSync(lock)) {
       try {
         process.kill(Number(read("stub-lock")), 0);
-        process.exit(1);
+        process.exit(Number(args[args.indexOf("-E") + 1]));
       } catch (error) {
         if (error.code !== "ESRCH") throw error;
         remove("stub-lock");
@@ -61,6 +75,7 @@ switch (command) {
     output(read("unpublished") ? "false" : "true");
     break;
   case "git":
+    if (args[2] === "fetch" && read("fail-fetch")) process.exit(128);
     if (args[2] === "rev-parse") output(args[1]);
     else if (args[2] === "remote") output("git@github.com:jwu/discord.git");
     else if (args[3] === "add") {
@@ -72,10 +87,11 @@ switch (command) {
     break;
   case "podman":
     switch (args[0]) {
-      case "info": output("true"); break;
+      case "info": output(args[2] === "{{.Host.LogDriver}}" ? read("log-driver") || "journald" : "true"); break;
       case "build": {
+        if (read("fail-build")) process.exit(125);
         if (read("hold-build")) {
-          write("build-held", "yes");
+          write("build-held", join(args.at(-1), ".."));
           while (read("hold-build")) {
             await new Promise((resolve) => setTimeout(resolve, 20));
           }
@@ -85,6 +101,7 @@ switch (command) {
         break;
       }
       case "run": {
+        if (!args.includes("--log-driver=none")) throw new Error("Validation enabled host logging");
         const mounted = args[args.indexOf("-v") + 1].split(":")[0];
         const result = spawnSync(process.execPath, [join(repo, "check_settings.ts"), mounted], { stdio: "inherit" });
         process.exitCode = result.status ?? 1;
@@ -117,6 +134,7 @@ switch (command) {
       case "inspect": output(read("invocation").padStart(64, "0")); break;
       case "logs": {
         if (args[1] !== read("invocation").padStart(64, "0")) process.exit(1);
+        if (read("fail-logs") === read("local-id")) process.exit(125);
         const log = read("local-id") === candidateId ? read("candidate-logs") || "ready" : "legacy";
         if (log === "ready") logReady();
         else if (log === "legacy") output("已在服务器 123456789012345678 注册 /ask，播报及问答频道为 123456789012345679");

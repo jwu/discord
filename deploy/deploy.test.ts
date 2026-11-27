@@ -112,8 +112,8 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
   const mark = (name: string, value: string) => writeFileSync(join(root, name), value);
   const read = (name: string) => existsSync(join(root, name)) ? readFileSync(join(root, name), "utf8") : "";
   const unmark = (name: string) => rmSync(join(root, name), { force: true });
-  for (const cmd of ["uname", "id", "stat", "mv", "flock", "loginctl", "node", "gh", "git", "podman", "systemctl"]) {
-    writeFileSync(join(path, cmd), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(dispatcher)} ${cmd} "$@"\n`, { mode: 0o700 });
+  for (const cmd of ["uname", "id", "stat", "du", "df", "mv", "flock", "loginctl", "node", "gh", "git", "podman", "systemctl"]) {
+    writeFileSync(join(path, cmd), `#!/bin/sh\nif ( : <&8 ) 2>/dev/null; then echo 'child unexpectedly inherited FD 8' >&2; exit 96; fi\nexec ${shellQuote(process.execPath)} ${shellQuote(dispatcher)} ${cmd} "$@"\n`, { mode: 0o700 });
   }
   writeFileSync(join(path, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   if (existing) {
@@ -128,24 +128,38 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
     mark("local-id", oldId);
     mark("container-image", oldId);
   }
-  const run = (mode = "deploy", settings = validSettings) => new Promise<{ status: number | null; stdout: string; stderr: string }>((done, fail) => {
+  const start = (mode: string, settings: typeof validSettings) => {
     const child = spawn("/bin/bash", [script, mode, checkout, mode === "rollback" ? "" : "v1.2.3"], {
+      detached: true,
       env: { ...process.env, HOME: home, PATH: `${path}:/usr/bin:/bin`, XDG_CONFIG_HOME: "", XDG_DATA_HOME: "", STUB_ROOT: root, STUB_REPO: repo },
     });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (data) => { stdout += data; });
-    child.stderr.setEncoding("utf8").on("data", (data) => { stderr += data; });
-    child.stdin.on("error", fail);
-    child.stdin.end(mode === "rollback" ? "" : JSON.stringify(settings));
-    child.on("error", fail);
-    child.on("close", (status) => {
-      assert.equal((stdout + stderr).includes(secret), false);
-      done({ status, stdout, stderr });
+    const result = new Promise<{ status: number | null; stdout: string; stderr: string }>((done, fail) => {
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (data) => { stdout += data; });
+      child.stderr.setEncoding("utf8").on("data", (data) => { stderr += data; });
+      child.stdin.on("error", fail);
+      child.stdin.end(mode === "rollback" ? "" : JSON.stringify(settings));
+      child.on("error", fail);
+      child.on("close", (status) => {
+        assert.equal((stdout + stderr).includes(secret), false);
+        done({ status, stdout, stderr });
+      });
     });
-  });
+    return { child, result };
+  };
+  const run = (mode = "deploy", settings = validSettings) => start(mode, settings).result;
   const pointer = (key: string) => readFileSync(join(releases, "active"), "utf8").split("\n").find((line) => line.startsWith(`${key} `))!.split(" ")[1];
-  return { releases, files, database, mark, read, unmark, run, pointer };
+  return { releases, files, database, mark, read, unmark, start, run, pointer };
+}
+
+async function waitForMarker(env: ReturnType<typeof fixture>, name: string) {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const value = env.read(name);
+    if (value) return value;
+    await sleep(25);
+  }
+  assert.fail(`Fixture did not reach ${name}`);
 }
 
 test("deployment accepts the stable readiness marker and manual rollback accepts the legacy log", async (context) => {
@@ -204,6 +218,109 @@ test("failed remote prechecks leave the release directory and services untouched
   assert.equal(existsSync(env.releases), false);
   assert.equal(env.read("transitions"), "");
   assert.equal(env.read("local-id"), oldId);
+});
+
+test("preflight rejects Podman log drivers without readback, and accepts k8s-file", async (context) => {
+  const env = fixture(context);
+  for (const driver of ["none", "passthrough"]) {
+    env.mark("log-driver", driver);
+    const result = await env.run();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /日志驱动不支持回读/);
+    assert.equal(existsSync(env.releases), false);
+  }
+  env.mark("log-driver", "k8s-file");
+  const dry = await env.run("dry-run");
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  assert.equal(env.read("transitions"), "");
+});
+
+test("Podman log read failure is reported separately from missing readiness and triggers rollback", async (context) => {
+  const env = fixture(context);
+  env.mark("fail-logs", candidateId);
+  const result = await env.run();
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /无法读取日志/);
+  assert.doesNotMatch(result.stderr, /未在健康检查窗口/);
+  assert.equal(env.read("container-image"), oldId);
+});
+
+test("preflight enforces live settings permissions and rejects shared-writable parents without sticky", async (context) => {
+  const env = fixture(context);
+  const parent = dirname(dirname(env.files[0]));
+  chmodSync(env.files[0], 0o640);
+  let result = await env.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /当前配置.*0600/);
+  chmodSync(env.files[0], 0o600);
+  env.mark("foreign-settings-owner", "yes");
+  result = await env.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /当前配置.*0600/);
+  env.unmark("foreign-settings-owner");
+  for (const mode of [0o770, 0o707]) {
+    chmodSync(parent, mode);
+    result = await env.run();
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /未设置 sticky/);
+  }
+  assert.equal(existsSync(env.releases), false);
+  chmodSync(parent, 0o1770);
+  result = await env.run("dry-run");
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test("an incorrectly owned staged settings file is rejected before building", async (context) => {
+  const env = fixture(context, false);
+  env.mark("foreign-settings-owner", "yes");
+  const result = await env.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /暂存配置.*0600/);
+  assert.doesNotMatch(env.read("commands"), /podman build/);
+  assert.deepEqual(readdirSync(env.releases), [".lock"]);
+});
+
+test("failed Git fetch and Podman build map to the documented preparation exit code", async (context) => {
+  const env = fixture(context);
+  for (const [marker, error] of [["fail-fetch", /无法拉取 Release tag/], ["fail-build", /候选镜像构建失败/]] as const) {
+    env.mark(marker, "yes");
+    const result = await env.run();
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, error);
+    env.unmark(marker);
+  }
+  assert.deepEqual(readdirSync(env.releases), [".lock"]);
+  assert.equal(env.read("transitions"), "");
+});
+
+test("disk checks reject low space before downtime and recheck before copying state", async (context) => {
+  const env = fixture(context);
+  env.mark("low-disk", "yes");
+  let result = await env.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /状态复制空间不足/);
+  assert.equal(existsSync(env.releases), false);
+  assert.equal(env.read("transitions"), "");
+  env.unmark("low-disk");
+  env.mark("low-backup-disk", "yes");
+  result = await env.run();
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /状态复制空间不足/);
+  assert.equal(env.read("container-image"), oldId);
+  env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
+});
+
+test("a low-space restore is refused before manual rollback stops the current service", async (context) => {
+  const env = fixture(context);
+  const deploy = await env.run();
+  assert.equal(deploy.status, 0, deploy.stdout + deploy.stderr);
+  const transitions = env.read("transitions");
+  env.mark("low-restore-disk", "yes");
+  const result = await env.run("rollback");
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /状态复制空间不足/);
+  assert.equal(env.read("transitions"), transitions);
+  assert.equal(env.read("container-image"), candidateId);
 });
 
 test("dry run and validation failure never stop the Bot or publish a release record", async (context) => {
@@ -317,13 +434,61 @@ test("a failed first deploy removes its files, state and local image, then a fre
   assert.match(rollback.stderr, /没有可手动恢复/);
 });
 
+test("failed pointer rename rolls back a healthy candidate without publishing it", async (context) => {
+  const env = fixture(context);
+  const oldRecord = "v1.0.0-20260101T000000Z.Abcdef";
+  const oldPointers = `current ${oldRecord}\nprevious -\n`;
+  mkdirSync(join(env.releases, oldRecord), { recursive: true, mode: 0o700 });
+  writeFileSync(join(env.releases, oldRecord, "tag"), "v1.0.0\n");
+  writeFileSync(join(env.releases, oldRecord, "image-id"), `${oldId}\n`);
+  writeFileSync(join(env.releases, "active"), oldPointers);
+  env.mark("fail-pointers", "yes");
+  const result = await env.run();
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+  assert.equal(env.read("container-image"), oldId);
+  assert.equal(env.read("local-id"), oldId);
+  assert.equal(readFileSync(join(env.releases, "active"), "utf8"), oldPointers);
+  assert.ok(!readdirSync(env.releases).some((name) => name.startsWith(".stage.")));
+  for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
+});
+
+test("HUP clears staged settings before the switch, and INT and TERM roll back during the switch", async (context) => {
+  await Promise.all((["SIGHUP", "SIGINT", "SIGTERM"] as const).map(async (signal) => {
+    const env = fixture(context);
+    const switching = signal !== "SIGHUP";
+    const hold = switching ? "hold-settings-rename" : "hold-build";
+    env.mark(hold, "yes");
+    const { child, result } = env.start("deploy", validSettings);
+    let temporary: string;
+    try {
+      const marker = await waitForMarker(env, switching ? "settings-temp" : "build-held");
+      temporary = switching ? marker : join(marker, "settings.json");
+      assert.equal(statSync(temporary).mode & 0o777, 0o600);
+      assert.ok(child.pid);
+      process.kill(-child.pid, signal);
+    } finally {
+      env.unmark(hold);
+      await result;
+    }
+    const outcome = await result;
+    assert.equal(outcome.status, switching ? 2 : 1, outcome.stdout + outcome.stderr);
+    assert.match(outcome.stderr, new RegExp(`收到 ${signal.slice(3)}`));
+    assert.equal(existsSync(temporary), false);
+    assert.ok(!readdirSync(env.releases).some((name) => name.startsWith(".stage.")));
+    assert.equal(env.read("container-image"), oldId);
+    if (!switching) assert.equal(env.read("transitions"), "");
+    for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
+    env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
+  }));
+});
+
 test("concurrent deployments cannot enter the build while the lock is held", async (context) => {
   const env = fixture(context);
   env.mark("hold-build", "yes");
   const first = env.run("dry-run");
   try {
-    for (let attempt = 0; attempt < 100 && !env.read("build-held"); attempt++) await sleep(25);
-    assert.equal(env.read("build-held"), "yes");
+    await waitForMarker(env, "build-held");
     const second = await env.run();
     assert.equal(second.status, 75, second.stderr);
     assert.match(second.stderr, /持有锁/);
