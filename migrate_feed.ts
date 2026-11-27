@@ -58,10 +58,25 @@ function countDigests(db: DatabaseSync): DigestCounts {
   return { windows: Number(counts.windows), events: Number(counts.events) };
 }
 
-function checkFeedCopy(
-  db: DatabaseSync, historyCounts: ReturnType<typeof countHistory>, channelId: string,
-  channelTables: readonly (typeof channelScopedFeedTables)[number][],
-) {
+function registeredChannelTables(db: DatabaseSync) {
+  // Include ordinary and generated columns while excluding virtual tables' hidden columns.
+  const names = db.prepare(`
+    SELECT s.name FROM main.sqlite_schema s WHERE s.type = 'table'
+    AND EXISTS (
+      SELECT 1 FROM pragma_table_xinfo(s.name, 'main') WHERE name = 'channel_id' COLLATE NOCASE AND hidden IN (0, 2, 3)
+    )
+    ORDER BY s.name
+  `).all().map(({ name }) => String(name));
+  const unregistered = names.filter((name) => !channelScopedFeedTables.some((table) => table === name.toLowerCase()));
+  if (unregistered.length) {
+    throw new FeedMigrationError(`未登记的频道归属表：${unregistered.map((name) => JSON.stringify(name)).join(", ")}。请更新迁移的频道表清单`);
+  }
+  const present = new Set(names.map((name) => name.toLowerCase()));
+  return channelScopedFeedTables.filter((table) => present.has(table));
+}
+
+function checkFeedCopy(db: DatabaseSync, historyCounts: ReturnType<typeof countHistory>, channelId: string) {
+  const channelTables = registeredChannelTables(db);
   const checked = db.prepare("PRAGMA quick_check").all();
   if (checked.length !== 1 || checked[0].quick_check !== "ok") throw new FeedMigrationError("播报库副本未通过 quick_check");
   if (countHistory(db).some((count, index) => count !== historyCounts[index])) {
@@ -137,10 +152,9 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
     let sharedDigests: DigestCounts | undefined;
     try {
       source = new DatabaseSync(shared, { readOnly: true });
+      const channelTables = registeredChannelTables(source);
       const historyCounts = countHistory(source);
       const queueColumns = new Set(source.prepare("PRAGMA table_info(pending_announcements)").all().map(({ name }) => name));
-      const hasChannelColumn = source.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'channel_id'");
-      const channelTables = channelScopedFeedTables.filter((table) => hasChannelColumn.get(table));
       const hasChannel = channelTables.includes("pending_announcements");
       const digestTableCount = source.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table' AND name IN ('digest_windows', 'digest_events')").get()?.n;
       if (digestTableCount) {
@@ -183,7 +197,7 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
         // SQLite can skip CHECK constraints during quick_check on a read-only connection.
         const rebuilt = new DatabaseSync(copy);
         try {
-          checkFeedCopy(rebuilt, historyCounts, channelId, channelTables);
+          checkFeedCopy(rebuilt, historyCounts, channelId);
           const pendingCount = hasChannel ? Number(rebuilt.prepare("SELECT count(*) AS n FROM pending_announcements").get()?.n) : 0;
           const digests = sharedDigests && countDigests(rebuilt);
           copies.push({ copy, target, channelId, pendingCount, digests });

@@ -383,7 +383,9 @@ test("the feed migration lists every channel-owned table in the production schem
   using db = new DatabaseSync(path, { readOnly: true });
   const tables = db.prepare(`
     SELECT s.name FROM sqlite_schema s WHERE s.type = 'table'
-    AND EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name = 'channel_id') ORDER BY s.name
+    AND EXISTS (
+      SELECT 1 FROM pragma_table_xinfo(s.name) WHERE name = 'channel_id' COLLATE NOCASE AND hidden IN (0, 2, 3)
+    ) ORDER BY s.name
   `).all();
   assert.deepEqual(tables.map(({ name }) => name), [...channelScopedFeedTables].sort());
 });
@@ -427,6 +429,96 @@ test("migration retains baseline-only history, discards unroutable queues, and s
     await migrateFeed(settings, 0n, directory);
     assert.deepEqual(readFeed(newFeed).seen, ["newer", "seen-a", "seen-b"]);
   }
+});
+
+test("deployment rolls back before publishing any copy of an unregistered channel table", async (context) => {
+  const env = fixture(context);
+  const directory = dirname(env.database[0]);
+  const source = join(directory, "github-discord.sqlite3");
+  seedSharedFeed(source, "queue");
+  const payload = "private future queue payload";
+  {
+    using db = new DatabaseSync(source);
+    db.exec("CREATE TABLE future_channel_queue (channel_id TEXT, payload TEXT)");
+    db.prepare("INSERT INTO future_channel_queue VALUES (?, ?)").run(channelA, payload);
+  }
+  const original = readFileSync(source);
+  // The link-failure fixture also records the first successful publication.
+  env.mark("fail-second-migration-link", "yes");
+  const result = await env.run("deploy", migrationSettings);
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /共享播报库迁移失败/);
+  assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+  const diagnostic = env.read("migration-error");
+  assert.match(diagnostic, /未登记的频道归属表.*future_channel_queue.*更新迁移的频道表清单/);
+  assert.ok(!(diagnostic + result.stdout + result.stderr).includes(payload));
+  assert.equal(env.read("first-migration-link"), "");
+  assert.equal(env.read("container-image"), oldId);
+  assert.equal(existsSync(join(env.releases, "active")), false);
+  assert.deepEqual(readdirSync(directory).filter((name) => name.startsWith("github-discord")), ["github-discord.sqlite3"]);
+  assert.deepEqual(readFileSync(source), original);
+});
+
+for (const storage of ["STORED", "VIRTUAL"] as const) {
+  test(`migration rejects an unregistered table with a ${storage} generated channel_id`, async (context) => {
+    const directory = tempDir(context);
+    const settings = join(directory, "fake-config");
+    const source = join(directory, "github-discord.sqlite3");
+    writeFileSync(settings, JSON.stringify(migrationSettings));
+    seedSharedFeed(source, "base");
+    {
+      using db = new DatabaseSync(source);
+      db.exec(`CREATE TABLE future_channel_queue (owner TEXT, channel_id TEXT GENERATED ALWAYS AS (owner) ${storage})`);
+      db.prepare("INSERT INTO future_channel_queue (owner) VALUES (?)").run(channelA);
+    }
+    await assert.rejects(migrateFeed(settings, 0n, directory), /未登记的频道归属表.*future_channel_queue/);
+    assert.deepEqual(readdirSync(directory).sort(), ["fake-config", "github-discord.sqlite3"]);
+  });
+}
+
+test("migration ignores a hidden FTS5 channel_id column", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(source, "base");
+  {
+    using db = new DatabaseSync(source);
+    db.exec("CREATE VIRTUAL TABLE channel_id USING fts5(body); INSERT INTO channel_id (body) VALUES ('feed history')");
+    assert.equal(db.prepare("SELECT hidden FROM pragma_table_xinfo('channel_id') WHERE name = 'channel_id'").get()?.hidden, 1);
+  }
+  await migrateFeed(settings, 0n, directory);
+  for (const channel of [channelA, channelB]) {
+    using db = new DatabaseSync(join(directory, `github-discord.${channel}.sqlite3`), { readOnly: true });
+    assert.equal(db.prepare("SELECT body FROM channel_id WHERE channel_id MATCH 'history'").get()?.body, "feed history");
+  }
+});
+
+test("a staged copy with an unregistered channel table prevents all publication", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(join(directory, "github-discord.sqlite3"), "base");
+  const unlink = fs.unlinkSync;
+  const cleanup = context.mock.method(fs, "unlinkSync", (path: Parameters<typeof unlink>[0]) => {
+    unlink(path);
+    if (typeof path !== "string" || !path.endsWith("/filtered.sqlite3")) return;
+    const secondCopy = join(dirname(path), `${channelB}.sqlite3`);
+    if (!existsSync(secondCopy)) return;
+    using db = new DatabaseSync(secondCopy);
+    db.exec('CREATE TABLE "future queue" (CHANNEL_ID TEXT)');
+  });
+  const publish = context.mock.method(fs, "linkSync");
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(migrateFeed(settings, 0n, directory), /未登记的频道归属表.*future queue/);
+    assert.equal(publish.mock.callCount(), 0);
+  } finally {
+    cleanup.mock.restore();
+    publish.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(directory).sort(), ["fake-config", "github-discord.sqlite3"]);
 });
 
 test("a failed check of the second channel leaves both targets unpublished", async (context) => {
