@@ -91,6 +91,12 @@ journalctl --user -u discord-bot.service -f
 
 Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需登录即可启动，需要该用户的 systemd linger，以及 Magpie 和代理也随主机启动。已部署的正式版本可以单独更新运行配置，从仓库根目录运行 `install -m 0600 ./settings.json ~/.config/discord-bot/settings.json`，再重启 Bot。此操作沿用当前正式版本的镜像。
 
+### 关闭与播报重试
+
+Bot 收到停止信号后会中止轮询和正在进行的问答处理，关闭 SQLite 后退出。若清理超过 10 秒，进程会强制退出。
+
+结果未知的批次会保留原 nonce，并优先在 60 秒后的频道轮询中重试，即使该频道暂停了新播报。Discord 仅在最近几分钟内按 nonce 去重。停机、限流或上游请求延迟导致重试超出该窗口时，已受理的播报可能重复。服务重启时不会查询 Discord 历史来对账。
+
 ## 验收
 
 - 用 `podman inspect discord-project-bot` 确认网络模式为 `none`，并验证容器没有到宿主机、局域网或 Tailscale 的直接网络路由。

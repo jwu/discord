@@ -70,7 +70,8 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
         pollIntervalSeconds = parsePollIntervalSeconds(subscription.pollIntervalSeconds, `${setting} 中频道 ${id} 的 pollIntervalSeconds`);
       }
       if ("events" in subscription) {
-        const names = subscription.events;
+        const events = subscription.events;
+        const names = events && typeof events === "object" && Object.keys(events).length === 0 ? [] : events;
         if (!Array.isArray(names) || !names.every((name): name is keyof typeof announcementEventTypes =>
           typeof name === "string" && Object.hasOwn(announcementEventTypes, name))) {
           throw new Error(`${setting} 中频道 ${id} 的 events 必须是数组，支持 ${Object.keys(announcementEventTypes).join(", ")}`);

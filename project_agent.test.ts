@@ -11,7 +11,7 @@ import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectSnapshot } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
-import { openProjectFeed } from "./project_feed.ts";
+import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
 import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
 
 const model = { provider: "faux", modelId: "faux-1" };
@@ -238,10 +238,18 @@ test("shutdown releases a hung publish and preserves its pending message across 
     };
     const later = { ...snapshot, fetchedAt: "2026-01-02T00:00:00.000Z" };
     const signal = AbortSignal.timeout(1_000);
-    const paused = openProjectFeed({ ...retryOptions, announcementTypes: [] });
+    const paused = openProjectFeed({
+      ...retryOptions, announcementTypes: [],
+      publish: async (message) => {
+        sent.push(message);
+        throw new AnnouncementRejected(new Error("missing permission"));
+      },
+      onError: (_repo, reason) => assert.equal(reason, "Error"),
+    });
     try {
       await paused.tick(later, signal);
-      assert.equal(sent.length, 1);
+      assert.equal(paused.hasUnconfirmedSends(), true);
+      assert.deepEqual(sent, [sent[0], sent[0]]);
     } finally {
       paused.close();
     }
@@ -252,14 +260,13 @@ test("shutdown releases a hung publish and preserves its pending message across 
     } finally {
       retry.close();
     }
-    assert.equal(sent.length, 2);
-    assert.deepEqual(sent[1], sent[0]);
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
-test("a timed-out publish retries the same nonce on the next tick", { timeout: 2_000 }, async () => {
+test("overlapping retries keep the original nonce when the timed-out send is later rejected", { timeout: 2_000 }, async () => {
   const repo = "owner/project";
   const shutdown = new AbortController();
   const response = Promise.withResolvers<void>();
@@ -269,11 +276,16 @@ test("a timed-out publish retries the same nonce on the next tick", { timeout: 2
   const feed = openProjectFeed({
     statePath: ":memory:", channelId: "channel", repos: [repo], publishTimeoutMs: 10,
     summarize: async () => "saved announcement",
-    publish: (message, signal) => {
+    publish: async (message, signal) => {
       sent.push(message);
-      if (sent.length !== 1) return Promise.resolve();
-      publishSignal = signal;
-      return response.promise;
+      if (sent.length === 1) {
+        publishSignal = signal;
+        return response.promise;
+      }
+      if (sent.length === 2) {
+        response.reject(new AnnouncementRejected(new Error("missing permission")));
+        throw new Error("retry response lost");
+      }
     },
     onError: (_repo, reason) => errors.push(reason),
   });
@@ -288,11 +300,11 @@ test("a timed-out publish retries the same nonce on the next tick", { timeout: 2
     assert.deepEqual(errors, ["TimeoutError"]);
     assert.equal(publishSignal?.reason?.name, "TimeoutError");
     await feed.tick(snapshot, shutdown.signal);
-    response.reject(new Error("the timed-out request eventually failed"));
-    await feed.tick(snapshot, shutdown.signal);
-    assert.equal(sent.length, 2);
-    assert.deepEqual(sent[1], sent[0]);
-    assert.deepEqual(errors, ["TimeoutError"]);
+    assert.equal(feed.hasUnconfirmedSends(), true);
+    const later = { ...snapshot, fetchedAt: "2026-01-02T00:00:00.000Z" };
+    await feed.tick(later, shutdown.signal);
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
+    assert.deepEqual(errors, ["TimeoutError", "Error"]);
   } finally {
     feed.close();
   }
@@ -354,7 +366,10 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
   const filtered = projectChannels({}, { [extra]: { repos: ["owner/extra", "owner/shared"], events: ["issues", "issues"] } });
   assert.equal(filtered.get(extra)?.askScope, subscriptions.get(extra)?.askScope);
   assert.deepEqual(filtered.get(extra)?.announcementTypes, ["IssuesEvent"]);
-  for (const events of [["commits"], "push", null]) {
+  for (const events of [[], {}]) {
+    assert.deepEqual(projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).get(extra)?.announcementTypes, []);
+  }
+  for (const events of [["commits"], "push", null, { issues: true }]) {
     assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 必须是数组/);
   }
   const narrowed = projectChannels({
@@ -502,8 +517,8 @@ test("the polling loop waits for the earliest channel and retries a feed that fa
       opened.push([channelId, now]);
       const feed = openProjectFeed({
         statePath, channelId, repos: [repo],
-        summarize: async () => repo,
-        publish: async () => published.push([channelId, now]),
+        summarize: async ({ events }) => events.map(({ id }) => id).join(","),
+        publish: async ({ content }) => published.push([content, now]),
         onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
       });
       return { tick: feed.tick, close() { feed.close(); closed.push(channelId); } };
@@ -522,12 +537,12 @@ test("the polling loop waits for the earliest channel and retries a feed that fa
       },
       fetchActivity: async (repos) => {
         requested.push([now, repos]);
-        const repositories = repos.map((repo) => ({
-          repo,
-          events: now >= (repo === healthyRepo ? 60_000 : 270_000)
-            ? [{ id: repo, type: "PushEvent" as const, at: fetchedAt, url: `https://github.com/${repo}` }]
-            : [],
-        }));
+        const repositories = repos.map((repo) => {
+          const event = (id: string) => ({ id, type: "PushEvent" as const, at: fetchedAt, url: `https://github.com/${repo}` });
+          const events = [event(`${repo}/baseline`)];
+          if (now >= (repo === healthyRepo ? 60_000 : 270_000)) events.unshift(event(`${repo}/new`));
+          return { repo, events };
+        });
         return { fetchedAt, repositories };
       },
       onOpenError: (channelId, error) => {
@@ -544,7 +559,7 @@ test("the polling loop waits for the earliest channel and retries a feed that fa
       [0, [healthyRepo]], [60_000, [healthyRepo]], [120_000, [healthyRepo]],
       [180_000, [recoveringRepo, healthyRepo]], [240_000, [healthyRepo]], [270_000, [recoveringRepo]],
     ]);
-    assert.deepEqual(published, [["healthy", 60_000], ["recovering", 270_000]]);
+    assert.deepEqual(published, [[`${healthyRepo}/new`, 60_000], [`${recoveringRepo}/new`, 270_000]]);
     assert.deepEqual(closed, ["recovering", "healthy"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -831,7 +846,7 @@ test("staggered channel polls fetch normalized shared repositories once and rout
   }
 });
 
-test("narrowing a subscription filters unsent batches and regenerates mixed summaries", async () => {
+test("a rejected send stays queued during a pause and is filtered when the subscription narrows", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-filter-queue-"));
   const agentPath = join(directory, "agent.sqlite3");
   const statePath = join(directory, "feed.sqlite3");
@@ -848,29 +863,41 @@ test("narrowing a subscription filters unsent batches and regenerates mixed summ
     { repo: pushOnly, events: [{ id: "only-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${pushOnly}` }] },
   ] };
   const attempts: string[] = [];
+  const errors: string[] = [];
   const options = {
     statePath, channelId: "channel", repos: [repo, pushOnly],
     onError: (repo: string, reason: string) => assert.fail(`${repo}: ${reason}`),
   };
   try {
-    await withAgent(agentPath, [fauxAssistantMessage([fauxText("old mixed summary")])], async (agent) => {
-      const shutdown = new AbortController();
+    await withAgent(agentPath, [fauxAssistantMessage([fauxText("old mixed summary")]), fauxAssistantMessage([fauxText("old push summary")])], async (agent) => {
       const feed = openProjectFeed({
         ...options,
-        summarize: async (request) => {
-          const content = await agent.summarize(request);
-          shutdown.abort();
-          return content;
-        },
-        publish: async () => assert.fail("shutdown should prevent the first send"),
+        summarize: agent.summarize,
+        publish: async () => { throw new AnnouncementRejected(new Error("missing permission")); },
+        onError: (repo) => errors.push(repo),
       });
       try {
         await feed.tick(baseline, signal);
-        await assert.rejects(feed.tick(snapshot, shutdown.signal), { name: "AbortError" });
+        await feed.tick(snapshot, signal);
+        assert.equal(feed.hasUnconfirmedSends(), false);
       } finally {
         feed.close();
       }
     });
+    assert.deepEqual(errors, [repo, pushOnly]);
+
+    const paused = openProjectFeed({
+      ...options, announcementTypes: [],
+      summarize: async () => assert.fail("a paused batch should keep its summary"),
+      publish: async () => assert.fail("a paused, definitively rejected batch should not send"),
+    });
+    try {
+      await paused.tick(snapshot, signal);
+      using store = new DatabaseSync(statePath, { readOnly: true });
+      assert.deepEqual(store.prepare("SELECT content FROM pending_announcements ORDER BY rowid").all().map(({ content }) => content), ["old mixed summary", "old push summary"]);
+    } finally {
+      paused.close();
+    }
 
     await withAgent(agentPath, [(context) => {
       const messages = JSON.stringify(context.messages);
@@ -945,9 +972,20 @@ test("broadcasts skip old GitHub events and remove the expired part of an unsent
     } finally {
       first.close();
     }
+    const later = { ...snapshot, fetchedAt: "2026-01-02T00:20:00Z" };
+    const paused = openProjectFeed({
+      ...options, maxEventAgeMinutes: 30, announcementTypes: [],
+      publish: async () => assert.fail("an unsent batch should stay paused"),
+    });
+    try {
+      await paused.tick(later, signal);
+      using store = new DatabaseSync(statePath, { readOnly: true });
+      assert.equal(store.prepare("SELECT content FROM pending_announcements").get()?.content, "at-original-cutoff,recent");
+    } finally {
+      paused.close();
+    }
     const retry = openProjectFeed({ ...options, maxEventAgeMinutes: 30, publish: async ({ content }) => attempts.push(content) });
     try {
-      const later = { ...snapshot, fetchedAt: "2026-01-02T00:20:00Z" };
       await retry.tick(later, signal);
       await retry.tick(later, signal);
     } finally {

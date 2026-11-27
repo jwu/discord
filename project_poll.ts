@@ -2,7 +2,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { ProjectSnapshot } from "./project_agent.ts";
 import type { openProjectFeed } from "./project_feed.ts";
 
-type ProjectFeed = ReturnType<typeof openProjectFeed>;
+type ProjectFeed = Pick<ReturnType<typeof openProjectFeed>, "tick" | "close"> & {
+  hasUnconfirmedSends?: () => boolean;
+};
 
 type ProjectPollChannel = {
   channelId: string;
@@ -12,6 +14,8 @@ type ProjectPollChannel = {
 };
 
 type ScheduledProjectChannel = ProjectPollChannel & { feed?: ProjectFeed; nextAt: number };
+
+const unconfirmedRetryIntervalSeconds = 60;
 
 type PollOptions = {
   signal: AbortSignal;
@@ -58,13 +62,15 @@ export async function pollProjectChannels(
   signal.throwIfAborted();
   const fetchCompletedAt = now();
   for (const { channel, feed } of ready) {
-    if (snapshot) {
-      await feed.tick(snapshot, signal).catch((error: unknown) => {
-        signal.throwIfAborted();
-        onTickError(error);
-      });
+    let interval = channel.pollIntervalSeconds;
+    try {
+      if (snapshot) await feed.tick(snapshot, signal);
+      if (feed.hasUnconfirmedSends?.()) interval = Math.min(interval, unconfirmedRetryIntervalSeconds);
+    } catch (error) {
+      signal.throwIfAborted();
+      onTickError(error);
     }
-    channel.nextAt = nextProjectPollAt(snapshot ? now() : fetchCompletedAt, channel.pollIntervalSeconds);
+    channel.nextAt = nextProjectPollAt(snapshot ? now() : fetchCompletedAt, interval);
   }
   return 0;
 }

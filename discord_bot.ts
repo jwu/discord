@@ -1,7 +1,9 @@
 import { ConversationBusy } from "@earendil-works/pi-durable";
-import { Client, Events, GatewayIntentBits, MessageFlags, Routes, SlashCommandBuilder, type ChatInputCommandInteraction, type SendableChannels } from "discord.js";
+import { Client, Events, GatewayIntentBits, MessageFlags, SlashCommandBuilder, type ChatInputCommandInteraction, type SendableChannels } from "discord.js";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
+import { exitAfterCleanup } from "./bot_shutdown.ts";
+import { createAnnouncementPublisher } from "./discord_publish.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
@@ -19,6 +21,11 @@ function required(env: NodeJS.ProcessEnv, name: string) {
   const value = env[name]?.trim();
   if (!value) throw new Error(`请设置 ${name}`);
   return value;
+}
+
+function reportStartupError(error: unknown) {
+  console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord Bot 启动失败 (${errorName(error)})`);
+  process.exitCode = 1;
 }
 
 async function main() {
@@ -39,10 +46,11 @@ async function main() {
     statePath: env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3",
   });
   const client = new Client({ intents: [GatewayIntentBits.Guilds], allowedMentions: { parse: [] } });
+  const publishAnnouncement = createAnnouncementPublisher(client.rest);
   const pending = new Set<string>();
+  const activeAsks = new Set<ReturnType<typeof agent.ask>>();
   const shutdown = new AbortController();
   let pollTask: Promise<void> | undefined;
-  let closing: Promise<void> | undefined;
 
   function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number) {
     return fetchProjectActivity(repos, {
@@ -54,7 +62,7 @@ async function main() {
 
   client.on(Events.Error, (error) => console.error(`Discord 客户端错误 (${error.name})`));
   client.on(Events.InteractionCreate, (interaction) => {
-    if (!interaction.isChatInputCommand() || interaction.commandName !== "ask" || interaction.guildId !== guildId) return;
+    if (shutdown.signal.aborted || !interaction.isChatInputCommand() || interaction.commandName !== "ask" || interaction.guildId !== guildId) return;
     void replyToQuestion(interaction).catch((error: unknown) => console.error(`Discord 回复失败 (${errorName(error)})`));
   });
 
@@ -77,14 +85,18 @@ async function main() {
     pending.add(sessionKey);
     try {
       await interaction.deferReply();
+      if (shutdown.signal.aborted) return;
       const deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(90_000)]);
       const snapshot = await fetchActivity(subscription.repos, deadline, 30);
+      if (shutdown.signal.aborted) return;
       let content: string;
       if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
         content = "暂时无法获取 GitHub 项目动态，请稍后再试。";
       } else {
         try {
-          const answer = await agent.ask({ sessionKey, requestId: interaction.id, question, snapshot, signal: deadline });
+          const task = agent.ask({ sessionKey, requestId: interaction.id, question, snapshot, signal: deadline });
+          activeAsks.add(task);
+          const answer = await task.finally(() => activeAsks.delete(task));
           content = discordText(answer || "暂时无法生成回答，请稍后再试。");
         } catch (error) {
           if (deadline.aborted || error instanceof ConversationBusy) {
@@ -95,13 +107,14 @@ async function main() {
           }
         }
       }
-      await interaction.editReply(content);
+      if (!shutdown.signal.aborted) await interaction.editReply(content);
     } finally {
       pending.delete(sessionKey);
     }
   }
 
   client.once(Events.ClientReady, async (ready) => {
+    if (shutdown.signal.aborted) return;
     try {
       const command = new SlashCommandBuilder()
         .setName("ask")
@@ -114,6 +127,7 @@ async function main() {
         }
         return { channel, subscription };
       }));
+      if (shutdown.signal.aborted) return;
       await ready.application.commands.create(command.toJSON(), guildId);
       if (shutdown.signal.aborted) return;
       pollTask = pollActivity(channels).catch((error: unknown) => {
@@ -123,9 +137,10 @@ async function main() {
       });
       console.log(`已在服务器 ${guildId} 注册 /ask，播报及问答频道为 ${[...subscriptions.keys()].join(", ")}`);
     } catch (error) {
+      if (shutdown.signal.aborted) return;
       console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord 初始化失败 (${errorName(error)})`);
       process.exitCode = 1;
-      await close();
+      stop();
     }
   });
 
@@ -141,10 +156,7 @@ async function main() {
         announcementTypes: subscription.announcementTypes,
         maxEventAgeMinutes: announcementMaxAgeMinutes,
         summarize: agent.summarize,
-        publish: ({ content, nonce }, signal) => client.rest.post(Routes.channelMessages(channel.id), {
-          body: { content: discordText(content), nonce, enforce_nonce: true, allowed_mentions: { parse: [] } },
-          signal,
-        }),
+        publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
         onError: (repo, reason) => console.error(`频道 ${channel.id} 的 ${repo} 播报暂未完成 (${reason})`),
       }),
     })), {
@@ -156,33 +168,31 @@ async function main() {
     });
   }
 
-  function close() {
-    closing ??= (async () => {
-      shutdown.abort();
-      client.destroy();
-      try {
-        await pollTask;
-      } finally {
-        await agent.close();
-      }
-    })();
-    return closing;
-  }
-
   function stop() {
-    void close().catch(() => { process.exitCode = 1; });
+    if (shutdown.signal.aborted) return;
+    void exitAfterCleanup(async () => {
+      shutdown.abort();
+      const results = await Promise.allSettled([
+        client.destroy(),
+        (async () => {
+          await Promise.allSettled([pollTask, ...activeAsks]);
+          await agent.close();
+        })(),
+      ]);
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    });
   }
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
   try {
     await client.login(token);
   } catch (error) {
-    await close();
-    throw error;
+    if (shutdown.signal.aborted) return;
+    reportStartupError(error);
+    stop();
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(error instanceof Error && error.constructor === Error ? error.message : `Discord Bot 启动失败 (${errorName(error)})`);
-  process.exitCode = 1;
-});
+main().catch(reportStartupError);
