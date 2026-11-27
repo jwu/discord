@@ -23,12 +23,22 @@ function stateFilePath(directory: string, path: string) {
   return file;
 }
 
+function removeUnchangedSidecar(path: string, kind: "WAL" | "SHM", observed: NonNullable<ReturnType<typeof statIfPresent>>) {
+  const current = statIfPresent(path);
+  if (!current || current.dev !== observed.dev || current.ino !== observed.ino || current.size !== observed.size) {
+    console.warn(`共享播报库的 ${kind} 辅助文件在关闭连接后发生变化，已跳过清理`);
+    return;
+  }
+  unlinkSync(path);
+}
+
 function removeEmptySourceSidecars(wal: string, shm: string, hadWal: boolean, hadShm: boolean) {
-  const currentWal = statIfPresent(wal);
-  if (currentWal && (!currentWal.isFile() || currentWal.size !== 0n)) return;
+  const observedWal = statIfPresent(wal);
+  if (observedWal && (!observedWal.isFile() || observedWal.size !== 0n)) return;
+  const observedShm = hadShm ? undefined : statIfPresent(shm);
   // With no WAL frames, a newly created shm only contains the empty WAL index and locks.
-  if (!hadShm && statIfPresent(shm)?.isFile()) unlinkSync(shm);
-  if (!hadWal && currentWal) unlinkSync(wal);
+  if (observedShm?.isFile()) removeUnchangedSidecar(shm, "SHM", observedShm);
+  if (!hadWal && observedWal) removeUnchangedSidecar(wal, "WAL", observedWal);
 }
 
 function countHistory(db: DatabaseSync) {
@@ -83,6 +93,8 @@ export async function migrateFeed(settingsPath: string, rollbackBytes: bigint, s
   // projectChannels derives each channel file alongside STATE_PATH.
   const directory = posix.dirname(shared);
   const { bavail, bsize } = statfsSync(directory, { bigint: true });
+  // Deployment holds the lock and has stopped the Bot. Only the migration container mounts /state during this operation.
+  // This requires exclusive access to the state directory, with no other SQLite connections.
   const wal = `${shared}-wal`;
   const shm = `${shared}-shm`;
   const originalWal = statIfPresent(wal);

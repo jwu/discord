@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import fs, { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -374,6 +374,45 @@ test("migration cleans empty sidecars created by opening a clean WAL database", 
   for (const suffix of ["-wal", "-shm"]) assert.equal(existsSync(source + suffix), false);
   assert.deepEqual(readFileSync(source), original);
   assert.deepEqual(readFeed(join(directory, `github-discord.${channelA}.sqlite3`)).seen, ["checkpointed", "seen-a", "seen-b"]);
+});
+
+test("migration warns and preserves an empty WAL replaced before cleanup", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  const wal = `${source}-wal`;
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(source, "base");
+  const db = new DatabaseSync(source);
+  db.exec("PRAGMA journal_mode = WAL; INSERT INTO seen VALUES ('checkpointed');");
+  db.close();
+  assert.equal(existsSync(wal), false);
+  const lstat = fs.lstatSync;
+  let walLookups = 0;
+  const lookup = context.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) => {
+    // The first lookup is before opening, the second after closing, and the third just before unlink.
+    if (args[0] === wal && ++walLookups === 3) {
+      renameSync(wal, `${wal}.observed`);
+      writeFileSync(wal, "");
+    }
+    return lstat(...args);
+  });
+  const warning = context.mock.method(console, "warn", () => {});
+  syncBuiltinESMExports();
+  try {
+    await migrateFeed(settings, 0n, directory);
+  } finally {
+    lookup.mock.restore();
+    warning.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const replacement = lstat(wal, { bigint: true });
+  const observed = lstat(`${wal}.observed`, { bigint: true });
+  assert.equal(replacement.dev, observed.dev);
+  assert.equal(replacement.size, observed.size);
+  assert.notEqual(replacement.ino, observed.ino);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.match(String(warning.mock.calls[0].arguments[0]), /WAL.*已跳过清理/);
 });
 
 test("migration reads uncheckpointed data without deleting an existing WAL or shm", async (context) => {
