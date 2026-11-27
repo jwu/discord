@@ -9,6 +9,8 @@ type PendingSummary = { content: string | null; attempt: number; nonce: string |
 type PendingAnnouncement = PendingSummary & { id: string; repo: string; events: string };
 type DigestWindow = { id: number; event_type: ProjectEvent["type"] };
 type PendingDigest = PendingSummary & DigestWindow;
+type GenerationRow = { kind: "announce"; id: string } | { kind: "digest"; id: number };
+type GenerationResult = { content: string | null; retryNow: boolean };
 type StoredDigestEvent = { repo: string; event: string };
 type Delivery = {
   key: string;
@@ -38,6 +40,7 @@ type FeedOptions = {
 
 const batchSize = 8;
 const generationWaitMs = 90_000;
+const generationInspectionMs = 1_000;
 const generationLifetimeMs = 30 * 60_000;
 
 export class AnnouncementRejected extends Error {
@@ -197,6 +200,14 @@ function createProjectFeed(db: DatabaseSync, {
     SELECT 1 FROM digest_windows WHERE channel_id = ? AND nonce IS NOT NULL
     LIMIT 1
   `);
+  const listGenerations = db.prepare(`
+    SELECT 'announce' AS kind, id, generation_started_at, rowid AS queue_order
+    FROM pending_announcements WHERE channel_id = ? AND generation_started_at IS NOT NULL
+    UNION ALL
+    SELECT 'digest', id, generation_started_at, id
+    FROM digest_windows WHERE channel_id = ? AND generation_started_at IS NOT NULL
+    ORDER BY generation_started_at, kind, queue_order
+  `);
   const unsettledGenerations = db.prepare(`
     SELECT 1 FROM pending_announcements WHERE channel_id = ? AND generation_started_at IS NOT NULL
     UNION ALL
@@ -205,6 +216,7 @@ function createProjectFeed(db: DatabaseSync, {
   `);
   const latestSends = new Map<string, symbol>();
   const pendingSettlements = new Map<string, AnnouncementSettlement>();
+  const deferredGenerations = new Set<string | number>();
   let closed = false;
 
   function acceptsEvent(event: ProjectEvent, oldestEventAt: number) {
@@ -216,6 +228,12 @@ function createProjectFeed(db: DatabaseSync, {
   function announcementId(repo: string, events: ProjectEvent[]) {
     const identity = [channelId, repo, ...events.map((event) => event.id)];
     return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  }
+
+  function narrowAnnouncement(row: PendingAnnouncement, events: ProjectEvent[]) {
+    const id = announcementId(row.repo, events);
+    narrowPending.run(id, JSON.stringify(events), row.id);
+    return id;
   }
 
   function transaction<T>(work: () => T): T {
@@ -252,7 +270,7 @@ function createProjectFeed(db: DatabaseSync, {
   }
 
   async function resumeGeneration(generation: SummaryInput, startedAt: number, signal: AbortSignal,
-    resume: (signal: AbortSignal) => Promise<string | null>) {
+    resume: (signal: AbortSignal) => Promise<string | null>): Promise<GenerationResult> {
     const remaining = startedAt + generationLifetimeMs - now();
     if (remaining > 0) {
       const waitSignal = remaining < generationWaitMs ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal;
@@ -366,7 +384,167 @@ function createProjectFeed(db: DatabaseSync, {
     return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal });
   }
 
-  async function publishDigests(signal: AbortSignal, generationSignal: () => AbortSignal | undefined) {
+  function currentAnnouncementEvents(row: PendingAnnouncement, events: ProjectEvent[], oldestEventAt: number, recovered = false) {
+    if (row.nonce) return events;
+    if ((includedTypes.size || recovered) && !subscribedRepos.has(row.repo)) return [];
+    return events.filter((event) => includedTypes.size ? acceptsEvent(event, oldestEventAt) : Date.parse(event.at ?? "") >= oldestEventAt);
+  }
+
+  async function recoverGenerations(oldestEventAt: number, signal: AbortSignal, generationSignal: () => AbortSignal | undefined) {
+    const failed = new Set<string | number>();
+
+    async function resolve(generation: SummaryInput, startedAt: number, waitSignal: AbortSignal, probe: boolean,
+      summarize: (signal: AbortSignal) => Promise<string | null>) {
+      if (!probe) return resumeGeneration(generation, startedAt, waitSignal, summarize);
+      const inspected = await inspectGeneration?.(generation, waitSignal);
+      waitSignal.throwIfAborted();
+      if (inspected?.status === "settled") return { content: inspected.content, retryNow: false };
+    }
+
+    async function recover(item: GenerationRow, waitSignal: AbortSignal, probe: boolean) {
+      if (item.kind === "announce") {
+        const row = getPending.get(item.id) as PendingAnnouncement | undefined;
+        if (!row || row.generation_started_at === null) return;
+        const { id, repo, attempt } = row;
+        try {
+          const queued = JSON.parse(row.events) as ProjectEvent[];
+          const result = await resolve({ kind: "announce", batchId: id, attempt }, row.generation_started_at, waitSignal, probe,
+            (resumeSignal) => summarizeBatch(repo, queued, id, attempt, resumeSignal));
+          if (!result) return;
+          failed.delete(id);
+          const events = currentAnnouncementEvents(row, queued, oldestEventAt, true);
+          if (!events.length) delivered.run(id);
+          else if (events.length !== queued.length) {
+            deferredGenerations.add(narrowAnnouncement(row, events));
+          } else if (result.content) saveContent.run(result.content, id);
+          else {
+            incrementAttempt.run(id);
+            if (result.retryNow) deferredGenerations.add(id);
+            else throw new Error("Agent 未返回摘要");
+          }
+        } catch (error) {
+          if (signal.aborted) throw error;
+          failed.add(id);
+          onError(repo, error instanceof Error ? error.name : "Unknown error");
+        }
+        return;
+      }
+
+      const row = getWindow.get(item.id) as PendingDigest | undefined;
+      if (!row || row.generation_started_at === null) return;
+      const { id: window, event_type: eventType, attempt } = row;
+      try {
+        const events = readDigestEvents(window);
+        const batchId = digestId(channelId, eventType, events.map(({ event }) => event.id));
+        const result = await resolve({ kind: "digest", channelId, eventType, events, batchId, attempt }, row.generation_started_at, waitSignal, probe,
+          (resumeSignal) => summarizeWindow(eventType, events, batchId, attempt, resumeSignal));
+        if (!result) return;
+        failed.delete(window);
+        const filtered = transaction(() => filterDigest(row));
+        if (filtered === "removed") return;
+        if (filtered === "narrowed") deferredGenerations.add(window);
+        else if (result.content) saveDigest.run(result.content, window);
+        else {
+          retryDigest.run(window);
+          if (result.retryNow) deferredGenerations.add(window);
+          else throw new Error("Agent 未返回摘要");
+        }
+      } catch (error) {
+        if (signal.aborted) throw error;
+        failed.add(window);
+        onError(eventType, error instanceof Error ? error.name : "Unknown error");
+      }
+    }
+
+    // Recover the oldest persisted attempts before admitting fresh work or sending to Discord.
+    for (const item of listGenerations.all(channelId, channelId) as GenerationRow[]) {
+      signal.throwIfAborted();
+      const waitSignal = generationSignal();
+      if (!waitSignal) break;
+      await recover(item, waitSignal, false);
+    }
+    // A terminal result can still be used without waiting for a model or asking it to abort.
+    if (!generationSignal() && inspectGeneration) {
+      const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(generationInspectionMs)]);
+      for (const item of listGenerations.all(channelId, channelId) as GenerationRow[]) {
+        signal.throwIfAborted();
+        if (probeSignal.aborted) break;
+        await recover(item, probeSignal, true);
+      }
+    }
+    return failed;
+  }
+
+  async function generateAnnouncement(id: string, repo: string, events: ProjectEvent[], attempt: number, signal: AbortSignal) {
+    startPendingGeneration.run(now(), id);
+    const content = await summarizeBatch(repo, events, id, attempt, signal);
+    if (!content) {
+      incrementAttempt.run(id);
+      throw new Error("Agent 未返回摘要");
+    }
+    saveContent.run(content, id);
+    return content;
+  }
+
+  async function generateDigest(window: number, eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal) {
+    if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
+    startDigestGeneration.run(now(), window);
+    const content = await summarizeWindow(eventType, events, batchId, attempt, signal);
+    if (!content) {
+      retryDigest.run(window);
+      throw new Error("Agent 未返回摘要");
+    }
+    saveDigest.run(content, window);
+    return content;
+  }
+
+  async function generateDeferred(oldestEventAt: number, signal: AbortSignal, generationSignal: () => AbortSignal | undefined, failed: Set<string | number>) {
+    // Unstarted work deferred by the budget gets the next available slot ahead of new arrivals.
+    for (const id of deferredGenerations) {
+      signal.throwIfAborted();
+      const waitSignal = generationSignal();
+      if (!waitSignal) break;
+      deferredGenerations.delete(id);
+      if (!includedTypes.size) continue;
+      if (typeof id === "string") {
+        const row = getPending.get(id) as PendingAnnouncement | undefined;
+        if (!row || row.content || row.generation_started_at !== null) continue;
+        let key = id;
+        try {
+          const queued = JSON.parse(row.events) as ProjectEvent[];
+          const events = currentAnnouncementEvents(row, queued, oldestEventAt);
+          if (!events.length) {
+            delivered.run(key);
+            continue;
+          }
+          let attempt = row.attempt;
+          if (events.length !== queued.length) {
+            key = narrowAnnouncement(row, events);
+            attempt = 0;
+          }
+          await generateAnnouncement(key, row.repo, events, attempt, waitSignal);
+        } catch (error) {
+          if (signal.aborted) throw error;
+          failed.add(key);
+          onError(row.repo, error instanceof Error ? error.name : "Unknown error");
+        }
+      } else {
+        const row = getWindow.get(id) as PendingDigest | undefined;
+        if (!row || row.content || row.generation_started_at !== null) continue;
+        try {
+          const events = readDigestEvents(id);
+          const batchId = digestId(channelId, row.event_type, events.map(({ event }) => event.id));
+          await generateDigest(id, row.event_type, events, batchId, row.attempt, waitSignal);
+        } catch (error) {
+          if (signal.aborted) throw error;
+          failed.add(id);
+          onError(row.event_type, error instanceof Error ? error.name : "Unknown error");
+        }
+      }
+    }
+  }
+
+  async function publishDigests(signal: AbortSignal, generationSignal: () => AbortSignal | undefined, failed: ReadonlySet<string | number>) {
     const blockedTypes = new Set<ProjectEvent["type"]>();
     for (const { id: window } of readyWindows.all(channelId) as { id: number }[]) {
       signal.throwIfAborted();
@@ -374,46 +552,24 @@ function createProjectFeed(db: DatabaseSync, {
       const deliveryKeyPrefix = `digest:${window}:`;
       if (!row || (row.nonce && pendingSettlements.has(deliveryKeyPrefix + row.nonce))) continue;
       const { event_type: eventType } = row;
-      const canPublish = includedTypes.size > 0 && !blockedTypes.has(eventType);
-      if (!row.nonce && row.generation_started_at === null && !canPublish) continue;
+      if (!row.nonce && (!includedTypes.size || blockedTypes.has(eventType))) continue;
+      if (row.generation_started_at !== null || failed.has(window)) {
+        blockedTypes.add(eventType);
+        continue;
+      }
       try {
-        let { content, nonce, attempt } = row;
-        const startedAt = row.generation_started_at;
+        let { content, nonce } = row;
         if (!nonce) {
-          let events = readDigestEvents(window);
-          let id = digestId(channelId, eventType, events.map(({ event }) => event.id));
-          if (startedAt !== null) {
-            const waitSignal = generationSignal();
-            if (!waitSignal) continue;
-            const result = await resumeGeneration({ kind: "digest", channelId, eventType, events, batchId: id, attempt }, startedAt,
-              waitSignal, (resumeSignal) => summarizeWindow(eventType, events, id, attempt, resumeSignal));
-            const filter = transaction(() => filterDigest(row));
-            if (filter === "removed") continue;
-            if (filter === "narrowed") {
-              events = readDigestEvents(window);
-              id = digestId(channelId, eventType, events.map(({ event }) => event.id));
-              attempt = 0;
-            } else if (result.content) {
-              content = result.content;
-              saveDigest.run(content, window);
-            } else {
-              retryDigest.run(window);
-              attempt++;
-              if (!result.retryNow) throw new Error("Agent 未返回摘要");
-            }
-          }
-          if (!canPublish) continue;
+          const events = readDigestEvents(window);
+          const id = digestId(channelId, eventType, events.map(({ event }) => event.id));
           if (!content) {
             const waitSignal = generationSignal();
-            if (!waitSignal) continue;
-            if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
-            startDigestGeneration.run(now(), window);
-            content = await summarizeWindow(eventType, events, id, attempt, waitSignal);
-            if (!content) {
-              retryDigest.run(window);
-              throw new Error("Agent 未返回摘要");
+            if (!waitSignal) {
+              deferredGenerations.add(window);
+              blockedTypes.add(eventType);
+              continue;
             }
-            saveDigest.run(content, window);
+            content = await generateDigest(window, eventType, events, id, row.attempt, waitSignal);
           }
           nonce = id.slice(0, 24);
         }
@@ -449,60 +605,41 @@ function createProjectFeed(db: DatabaseSync, {
         if ("unavailable" in activity) onError(activity.repo, activity.unavailable);
         else ingest(activity.repo, activity.events, oldestEventAt);
       }
+      const failed = await recoverGenerations(oldestEventAt, signal, generationSignal);
+      await generateDeferred(oldestEventAt, signal, generationSignal, failed);
+
       const blockedRepos = new Set<string>();
       for (const { id: pendingId } of listPending.all(channelId)) {
         signal.throwIfAborted();
         const row = getPending.get(pendingId) as PendingAnnouncement | undefined;
         if (!row || pendingSettlements.has(row.id)) continue;
+        if (row.generation_started_at !== null || failed.has(row.id)) {
+          blockedRepos.add(row.repo);
+          continue;
+        }
         try {
           let { id, content, attempt } = row;
-          const startedAt = row.generation_started_at;
-          const queuedEvents = JSON.parse(row.events) as ProjectEvent[];
-          let resumed: Awaited<ReturnType<typeof resumeGeneration>> | undefined;
-          if (startedAt !== null) {
-            const waitSignal = generationSignal();
-            if (!waitSignal) continue;
-            resumed = await resumeGeneration({ kind: "announce", batchId: id, attempt }, startedAt, waitSignal,
-              (resumeSignal) => summarizeBatch(row.repo, queuedEvents, id, attempt, resumeSignal));
-          }
-          const paused = !row.nonce && !includedTypes.size;
-          let events = queuedEvents;
-          if (!row.nonce) {
-            if ((!paused || resumed) && !subscribedRepos.has(row.repo)) events = [];
-            else events = queuedEvents.filter((event) => paused ? Date.parse(event.at ?? "") >= oldestEventAt : acceptsEvent(event, oldestEventAt));
-          }
+          const queued = JSON.parse(row.events) as ProjectEvent[];
+          const events = currentAnnouncementEvents(row, queued, oldestEventAt);
           if (!events.length) {
             delivered.run(id);
             continue;
           }
-          const blocked = !row.nonce && blockedRepos.has(row.repo);
-          if (blocked && !resumed) continue;
-          if ((!paused || resumed) && events.length !== queuedEvents.length) {
-            const filteredId = announcementId(row.repo, events);
-            narrowPending.run(filteredId, JSON.stringify(events), id);
-            id = filteredId;
+          // Unconfirmed Discord sends keep their retry window when another batch fails.
+          if (!row.nonce && (!includedTypes.size || blockedRepos.has(row.repo))) continue;
+          if (events.length !== queued.length) {
+            id = narrowAnnouncement(row, events);
             content = null;
             attempt = 0;
-          } else if (resumed?.content) {
-            content = resumed.content;
-            saveContent.run(content, id);
-          } else if (resumed) {
-            incrementAttempt.run(id);
-            attempt++;
-            if (!resumed.retryNow) throw new Error("Agent 未返回摘要");
           }
-          // Unconfirmed Discord sends keep their retry window when another batch fails.
-          if (paused || blocked) continue;
           if (!content) {
             const waitSignal = generationSignal();
-            if (!waitSignal) continue;
-            startPendingGeneration.run(now(), id);
-            content = await summarizeBatch(row.repo, events, id, attempt, waitSignal);
-            if (!content) {
-              incrementAttempt.run(id);
-              throw new Error("Agent 未返回摘要");
+            if (!waitSignal) {
+              deferredGenerations.add(id);
+              blockedRepos.add(row.repo);
+              continue;
             }
-            saveContent.run(content, id);
+            content = await generateAnnouncement(id, row.repo, events, attempt, waitSignal);
           }
           const nonce = row.nonce ?? id.slice(0, 24);
           await sendAnnouncement(content, nonce, Boolean(row.nonce), signal, {
@@ -518,13 +655,13 @@ function createProjectFeed(db: DatabaseSync, {
           onError(row.repo, error instanceof Error ? error.name : "Unknown error");
         }
       }
-      await publishDigests(signal, generationSignal);
+      await publishDigests(signal, generationSignal, failed);
     },
     hasUnconfirmedSends() {
       return pendingSettlements.size > 0 || Boolean(unconfirmed.get(channelId, channelId));
     },
     hasUnsettledGenerations() {
-      return Boolean(unsettledGenerations.get(channelId, channelId));
+      return deferredGenerations.size > 0 || Boolean(unsettledGenerations.get(channelId, channelId));
     },
     close() {
       try {
@@ -534,6 +671,7 @@ function createProjectFeed(db: DatabaseSync, {
         closed = true;
         latestSends.clear();
         pendingSettlements.clear();
+        deferredGenerations.clear();
       }
     },
   };

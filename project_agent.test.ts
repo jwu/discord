@@ -989,7 +989,10 @@ for (const overdue of [false, true]) test(`one tick shares its generation budget
       seeded.push({ batchId: request.batchId, attempt: request.attempt });
     }
     if (stage === "budget") wait(request);
-    if (stage === "retry") retryIds.push(request.batchId);
+    if (stage === "retry") {
+      retryIds.push(request.batchId);
+      now += 30_000;
+    }
     return Promise.reject(new DOMException("simulated wait", "TimeoutError"));
   }
   const feed = openProjectFeed({
@@ -1002,7 +1005,10 @@ for (const overdue of [false, true]) test(`one tick shares its generation budget
     },
     abortGeneration: async ({ batchId, attempt }, signal) => {
       if (stage === "budget") wait({ batchId, attempt, signal });
-      if (stage === "retry") retryIds.push(batchId);
+      if (stage === "retry") {
+        retryIds.push(batchId);
+        now += 30_000;
+      }
       throw new DOMException("simulated abort wait", "TimeoutError");
     },
     publish: async () => assert.fail("an unsettled batch must stay frozen"),
@@ -1037,15 +1043,171 @@ for (const overdue of [false, true]) test(`one tick shares its generation budget
     assert.equal(channels[0].nextAt, followingChannelStarted + 60_000);
     assert.deepEqual(waited.map(({ batchId, attempt }) => ({ batchId, attempt })), seeded.slice(0, 2));
     assert.equal(waited[0].signal, waited[1].signal);
-    assert.deepEqual(inspections, overdue ? seeded.slice(0, 2).map(({ batchId }) => batchId) : []);
+    const ids = seeded.map(({ batchId }) => batchId);
+    assert.deepEqual(inspections, overdue ? [...ids.slice(0, 2), ...ids] : ids);
     assert.equal(feed.hasUnsettledGenerations(), true);
 
     stage = "retry";
-    now = channels[0].nextAt;
+    const retryAt = channels[0].nextAt;
+    now = retryAt;
     await feed.tick(testSnapshot(), signal);
-    assert.deepEqual(retryIds, seeded.map(({ batchId }) => batchId));
+    assert.equal(now - retryAt, 90_000);
+    assert.deepEqual(retryIds, ids);
   } finally {
     feed.close();
+  }
+});
+
+for (const overdue of [false, true]) test(`continuous immediate traffic gives an old ${overdue ? "overdue" : "pending"} digest first access to the budget`, async ({ mock }) => {
+  const start = Date.parse(fetchedAt);
+  const signal = new AbortController().signal;
+  const repo = "owner/project";
+  const published = new Map<string, number>();
+  const immediateStarts = new Map<string, number>();
+  const settledAt = new Map<string, number>();
+  const digestActions: [action: string, round: number][] = [];
+  const errors: string[] = [];
+  const warn = mock.method(console, "warn", () => {});
+  let now = start;
+  let round = 0;
+  const timeout = () => new DOMException("simulated wait", "TimeoutError");
+  const event = (id: string, type: ProjectEvent["type"]): ProjectEvent => ({
+    id, type, action: "opened", at: new Date(now).toISOString(), url: `https://github.com/${repo}`,
+  });
+  const snapshot = (events: ProjectEvent[] = []): ProjectSnapshot => ({ fetchedAt: new Date(now).toISOString(), repositories: [{ repo, events }] });
+  const feed = openProjectFeed({
+    statePath: ":memory:", channelId: "channel", repos: [repo], now: () => now,
+    announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
+    summarize: async ({ events: [first] }) => {
+      const { id } = first;
+      const readyAt = settledAt.get(id);
+      if (readyAt !== undefined && now >= readyAt) return id;
+      assert.equal(readyAt, undefined, "the next scheduled attempt should find the original immediate result ready");
+      assert.equal(immediateStarts.has(id), false);
+      immediateStarts.set(id, round);
+      settledAt.set(id, now + 100_000);
+      now += 90_000;
+      throw timeout();
+    },
+    summarizeDigest: async ({ attempt, events }) => {
+      if (events[0].event.id === "later-digest") return "later-digest";
+      digestActions.push([attempt ? "replacement" : round ? "reattach" : "submit", round]);
+      if (round) return "old-digest";
+      throw timeout();
+    },
+    inspectGeneration: async ({ kind }) => {
+      if (kind === "digest") {
+        const aborted = digestActions.some(([action]) => action === "abort");
+        digestActions.push(["inspect", round]);
+        if (aborted) return { status: "settled", content: null };
+      }
+      return { status: "running" };
+    },
+    abortGeneration: async ({ kind, attempt }) => {
+      assert.equal(kind, "digest");
+      assert.equal(attempt, 0);
+      digestActions.push(["abort", round]);
+    },
+    publish: async ({ content }) => {
+      assert.equal(published.has(content), false);
+      published.set(content, round);
+    },
+    onError: (_source, reason) => errors.push(reason),
+  });
+  try {
+    // The overdue case finishes its abort without a response. The last inspection observes the terminal outcome.
+    await feed.tick(snapshot(), signal);
+    await feed.tick(snapshot([event("old-digest", "IssuesEvent")]), signal);
+    now += 60_000;
+    await feed.tick(snapshot(), signal);
+    now += overdue ? 31 * 60_000 : 60_000;
+    for (round = 1; round <= 20; round++) {
+      const recent = [event(`immediate-${round}`, "PushEvent")];
+      if (round === 6) recent.push(event("later-digest", "IssuesEvent"));
+      await feed.tick(snapshot(recent), signal);
+      now += 60_000;
+    }
+    await feed.tick(snapshot(), signal);
+    assert.equal(published.get("old-digest"), 1);
+    assert.equal(published.get("later-digest"), 8);
+    assert.deepEqual(digestActions, overdue
+      ? [["submit", 0], ["inspect", 1], ["abort", 1], ["inspect", 1], ["replacement", 1]]
+      : [["submit", 0], ["reattach", 1]]);
+    assert.equal(warn.mock.callCount(), Number(overdue));
+    assert.equal(immediateStarts.size, 20);
+    for (const [id, started] of immediateStarts) {
+      assert.equal(published.get(id), started + 1);
+    }
+    assert.deepEqual(errors, Array(21).fill("TimeoutError"));
+  } finally {
+    feed.close();
+  }
+});
+
+test("mixed recovery orders waits by age and a ready successor waits for its repository queue head", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-recovery-order-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const signal = new AbortController().signal;
+  const start = Date.parse(fetchedAt);
+  const waited: string[] = [];
+  const probed: string[] = [];
+  const published: string[] = [];
+  let now = start;
+  let stage: "seed" | "budget" | "finish" = "seed";
+  let firstId = "";
+  let digestId = "";
+  const events = (id: string, type: ProjectEvent["type"]): ProjectEvent[] => [{ id, type, action: "opened", at: fetchedAt, url: `https://github.com/${repo}` }];
+  const feed = openProjectFeed({
+    statePath, channelId: "channel", repos: [repo], now: () => now,
+    announcementIntervals: new Map([["PushEvent", null], ["IssuesEvent", 60]]),
+    summarize: async ({ batchId, events: [event] }) => {
+      if (stage === "seed") {
+        firstId ||= batchId;
+        throw new DOMException("simulated wait", "TimeoutError");
+      }
+      waited.push(event.id);
+      return event.id;
+    },
+    summarizeDigest: async ({ batchId }) => {
+      digestId = batchId;
+      if (stage === "budget") {
+        waited.push("digest");
+        now += 90_000;
+      }
+      throw new DOMException("simulated wait", "TimeoutError");
+    },
+    inspectGeneration: async ({ batchId }) => {
+      probed.push(batchId);
+      return batchId === digestId ? { status: "settled", content: "digest" } : { status: "running" };
+    },
+    publish: async ({ content }) => published.push(content),
+    onError: (_source, reason) => assert.equal(reason, "TimeoutError"),
+  });
+  const snapshot = (events: ProjectEvent[] = []): ProjectSnapshot => ({ fetchedAt: new Date(now).toISOString(), repositories: [{ repo, events }] });
+  try {
+    await feed.tick(snapshot(), signal);
+    await feed.tick(snapshot([...events("first", "PushEvent"), ...events("digest", "IssuesEvent")]), signal);
+    now += 60_000;
+    await feed.tick(snapshot(events("second", "PushEvent")), signal);
+    using db = new DatabaseSync(statePath);
+    db.prepare("UPDATE pending_announcements SET generation_started_at = ? WHERE id = ?").run(start + 120_000, firstId);
+    db.prepare("UPDATE pending_announcements SET generation_started_at = ? WHERE id <> ?").run(start + 30_000, firstId);
+    now = start + 120_000;
+    stage = "budget";
+    await feed.tick(snapshot(), signal);
+    assert.deepEqual(waited, ["second", "digest"]);
+    assert.deepEqual(probed, [digestId, firstId]);
+    assert.deepEqual(published, ["digest"]);
+
+    stage = "finish";
+    now += 60_000;
+    await feed.tick(snapshot(), signal);
+    assert.deepEqual(waited, ["second", "digest", "first"]);
+    assert.deepEqual(published, ["digest", "first", "second"]);
+  } finally {
+    feed.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
