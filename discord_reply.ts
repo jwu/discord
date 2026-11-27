@@ -87,9 +87,12 @@ export async function readReplyHistory(
 }
 
 const discordReplyLimit = 1900;
+const discordReplyMaxParts = 8;
+const omissionNotice = "（回答过长，剩余内容已省略）";
 const fenceLineStart = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/;
 
 type CodeFence = { marker: string; opener: string };
+type ReplyPart = { prefix: string; source: string; suffix: string };
 
 function isClosingFence(open: CodeFence, marker: string, rest: string) {
   return marker[0] === open.marker[0] && marker.length >= open.marker.length && !rest.trim();
@@ -172,7 +175,7 @@ function continuedLineLimit(content: string, start: number, open?: CodeFence) {
   return start + match[0].indexOf(match[1]) + (open?.marker.length ?? 3) - 1;
 }
 
-export function* discordReplyParts(content: string) {
+function* fencedReplyParts(content: string, maxParts: number, lastPartReserve = 0): Generator<ReplyPart> {
   if (content.length <= discordReplyLimit) {
     if (content) yield { prefix: "", source: content, suffix: "" };
     return;
@@ -189,10 +192,12 @@ export function* discordReplyParts(content: string) {
   }
 
   let start = 0;
-  while (start < content.length) {
+  let count = 0;
+  while (start < content.length && count < maxParts) {
     const inherited = fences[fenceIndex - 1]?.open;
     const prefix = inherited?.opener ?? "";
-    const hardEnd = start + discordReplyLimit - prefix.length;
+    const reserve = count === maxParts - 1 ? lastPartReserve : 0;
+    const hardEnd = start + discordReplyLimit - prefix.length - reserve;
     const maxEnd = Math.min(hardEnd, continuedLineLimit(content, start, inherited));
     const finalSuffix = inherited && fences.at(-1)?.open === inherited ? closing(content.length, inherited) : "";
     if (content.length <= maxEnd && content.length + finalSuffix.length <= hardEnd) {
@@ -208,7 +213,7 @@ export function* discordReplyParts(content: string) {
     const next = fences[cut.index];
     // Keep the closing marker with its code, even when the following newline will need its own part.
     if (cut.open && next && next.end <= maxEnd) cut = cutAt(next.lineEnd <= maxEnd ? next.lineEnd : next.end);
-    while (true) {
+    while (cut.end > start) {
       const end = cut.open && cut.end + closing(cut.end, cut.open).length > hardEnd
         ? hardEnd - cut.open.marker.length - 1
         : keepFenceContext(content, start, cut.end, cut.open);
@@ -216,12 +221,52 @@ export function* discordReplyParts(content: string) {
       cut = cutAt(end);
     }
 
+    if (cut.end <= start) return;
     const source = content.slice(start, cut.end);
     const suffix = cut.open ? closing(cut.end, cut.open) : "";
-    if (prefix || suffix || source.trim()) yield { prefix, source, suffix };
+    if (prefix || suffix || source.trim()) {
+      yield { prefix, source, suffix };
+      count++;
+    }
     fenceIndex = cut.index;
     start = cut.end;
   }
+}
+
+function plainReplyParts(content: string) {
+  const parts: ReplyPart[] = [];
+  let start = 0;
+  while (start < content.length) {
+    const end = safeSplitPoint(content, Math.min(start + discordReplyLimit, content.length));
+    const source = content.slice(start, end);
+    if (source.trim()) parts.push({ prefix: "", source, suffix: "" });
+    start = end;
+  }
+  return parts;
+}
+
+export function discordReplyParts(content: string) {
+  const parts = Array.from(fencedReplyParts(content, discordReplyMaxParts + 1));
+  if (parts.length <= discordReplyMaxParts) return parts;
+
+  if (content.length <= discordReplyMaxParts * discordReplyLimit) {
+    const plain = plainReplyParts(content);
+    if (plain.length <= discordReplyMaxParts) {
+      console.debug("Discord reply exceeded the part limit with code fence preservation. Splitting as plain text.");
+      return plain;
+    }
+  }
+
+  const truncated = Array.from(fencedReplyParts(content, discordReplyMaxParts, omissionNotice.length + 1));
+  const lastIndex = discordReplyMaxParts - 1;
+  const last = truncated[lastIndex];
+  if (!last) {
+    truncated.push({ prefix: "", source: "", suffix: omissionNotice });
+  } else {
+    const separator = (last.suffix || last.source).endsWith("\n") ? "" : "\n";
+    last.suffix += separator + omissionNotice;
+  }
+  return truncated;
 }
 
 export function splitDiscordReply(content: string): string[] {

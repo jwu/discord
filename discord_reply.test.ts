@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MessageType } from "discord.js";
-import { codeFenceBoundaries, discordReplyParts, readReplyHistory, splitDiscordReply, type FetchMessage, type ReplyMessage } from "./discord_reply.ts";
+import { codeFenceBoundaries, discordReplyParts, readReplyHistory, sendDiscordReply, splitDiscordReply, type FetchMessage, type ReplyMessage } from "./discord_reply.ts";
 
 function message(id: string, previous?: string, fields: Partial<ReplyMessage> = {}): ReplyMessage {
   return {
@@ -245,11 +245,15 @@ function codeMembership(content: string) {
   return membership;
 }
 
+const omissionNotice = "（回答过长，剩余内容已省略）";
+
 function assertSplitMembership(original: string, location: string) {
   const expected = codeMembership(original);
   assert.ok(expected.includes(0) && expected.includes(1), location);
+  const parts = discordReplyParts(original);
+  assert.ok(parts.length <= 8, location);
   let offset = 0;
-  for (const { prefix, source, suffix } of discordReplyParts(original)) {
+  for (const { prefix, source, suffix } of parts) {
     const part = prefix + source + suffix;
     const partLocation = `${location}, offset ${offset}`;
     assert.ok(source.length && part.trim().length && part.length <= 1900, partLocation);
@@ -260,15 +264,76 @@ function assertSplitMembership(original: string, location: string) {
     assert.equal(actual.compare(expected, offset, offset + source.length), 0, partLocation);
     offset += source.length;
   }
-  assert.equal(offset, original.length, location);
+  if (offset < original.length) {
+    assert.equal(parts.length, 8, location);
+    const last = parts.at(-1)!;
+    const rendered = last.prefix + last.source + last.suffix;
+    assert.ok(rendered.endsWith(`\n${omissionNotice}`), location);
+    assert.equal(codeMembership(rendered).at(-1), 0, location);
+  } else {
+    assert.ok(!parts.at(-1)?.suffix.endsWith(omissionNotice), location);
+    assert.equal(offset, original.length, location);
+  }
 }
 
-test("preserves fenced code membership when a literal marker run exceeds the part limit", () => {
+test("splits a 2122-character answer with a pathological marker run into plain parts", ({ mock }) => {
+  const debug = mock.method(console, "debug", () => {});
   for (const marker of ["`", "~"]) {
     const fence = marker.repeat(3);
     const original = `${fence}ts\nx${marker.repeat(2100)}\ncode\n${fence}\nprose`;
-    assertSplitMembership(original, `overlong ${fence} run`);
+    assert.equal(original.length, 2122);
+    const parts = splitDiscordReply(original);
+    assert.equal(parts.length, 2);
+    assert.equal(parts.join(""), original);
+    assert.ok(parts.every((part) => part.length <= 1900));
   }
+  assert.equal(debug.mock.callCount(), 2);
+});
+
+test("keeps surrogate pairs and CRLF in the plain fallback", ({ mock }) => {
+  const debug = mock.method(console, "debug", () => {});
+  const content = `\`\`\`ts\n${"x".repeat(1893)}${"`".repeat(2100)}\n\`\`\``;
+  for (const boundary of ["\r\n", "😀"]) {
+    const input = content.slice(0, 1899) + boundary + content.slice(1899);
+    const parts = splitDiscordReply(input);
+    assert.ok(parts.length <= 4);
+    assert.equal(parts.join(""), input);
+    assert.ok(parts.every((part) => part.length <= 1900 && part.isWellFormed() && !part.endsWith("\r")));
+  }
+  assert.equal(debug.mock.callCount(), 2);
+});
+
+test("sends at most eight parts and places the omission notice after the closing fence", async () => {
+  const original = `\`\`\`ts\n${"x".repeat(30_000)}\n\`\`\``;
+  const sent: string[] = [];
+  await sendDiscordReply(async ({ content }, previousId) => {
+    assert.equal(previousId, sent.length ? String(sent.length) : undefined);
+    assert.ok(content && content.length <= 1900);
+    sent.push(content);
+    return { id: String(sent.length) };
+  }, original, new AbortController().signal);
+  assert.equal(sent.length, 8);
+  assert.ok(sent[7].endsWith(`\n\`\`\`\n${omissionNotice}`));
+  assert.ok(sent.slice(0, 7).every((part) => !part.includes(omissionNotice)));
+  assertSplitMembership(original, "long fenced answer");
+});
+
+test("includes a full eight-part answer and reserves room for the notice only on overflow", () => {
+  const full = "x".repeat(8 * 1900);
+  const complete = splitDiscordReply(full);
+  assert.equal(complete.length, 8);
+  assert.equal(complete.join(""), full);
+  const truncated = splitDiscordReply(full + "y");
+  assert.equal(truncated.length, 8);
+  assert.equal(truncated[7].length, 1900);
+  assert.ok(truncated[7].endsWith(`\n${omissionNotice}`));
+});
+
+test("keeps the notice outside code when a CRLF would make plain fallback exceed eight parts", () => {
+  const opening = "```ts\n";
+  const original = `${opening}${"x".repeat(1899 - opening.length)}\r\n${"x".repeat(8 * 1900 - 1901)}`;
+  assert.equal(original.length, 8 * 1900);
+  assertSplitMembership(original, "CRLF at the raw part limit");
 });
 
 test("preserves fenced code membership in 10,000 seeded replies", () => {
@@ -278,16 +343,17 @@ test("preserves fenced code membership in 10,000 seeded replies", () => {
     state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
     return Math.floor(state / 0x1_0000_0000 * limit);
   }
-  function block(character: string, language: string, newline: string, closed = true) {
+  function block(character: string, language: string, newline: string, compact: boolean, closed = true) {
     const width = 3 + random(10);
     const marker = character.repeat(width);
     const literalMarker = character.repeat(width + random(4));
     const indent = " ".repeat(random(4));
     const opener = `${indent}${marker}${language}`;
     const falseCloser = `${indent}${literalMarker}${" ".repeat(random(8))}😀 code`;
-    const markerAtEnd = `${"x".repeat(1850 + random(100))}😀${" ".repeat(random(6))}${literalMarker}\t`;
-    const longFalseCloser = `${indent}${literalMarker}${" ".repeat(1850 + random(100))}x😀`;
-    const nearLimit = `${"x".repeat(1850 + random(100))}😀`;
+    const padding = compact ? 100 : 1850;
+    const markerAtEnd = `${"x".repeat(padding + random(100))}😀${" ".repeat(random(6))}${literalMarker}\t`;
+    const longFalseCloser = `${indent}${literalMarker}${" ".repeat(padding + random(100))}x😀`;
+    const nearLimit = `${"x".repeat(padding + random(100))}😀`;
     const longLine = `${"y".repeat(1900 + random(1000))}😀`;
     const closer = `${indent}${character.repeat(width + random(3))}`;
     const lines = [opener, nearLimit, falseCloser, markerAtEnd, longFalseCloser, longLine];
@@ -301,7 +367,8 @@ test("preserves fenced code membership in 10,000 seeded replies", () => {
     const prose = `${"z".repeat(1850 + random(100))}😀${first.repeat(3 + random(10))} inline text\r\n`;
     const language = ["ts", "javascript", "python", "c++"][random(4)];
     const closed = random(4) !== 0;
-    const original = `${prose}${block(first, language, "\r\n")}\r\nprose 😀\n${block(second, "", "\n", closed)}after 😀`;
+    const compact = random(2) === 0;
+    const original = `${prose}${block(first, language, "\r\n", compact)}\r\nprose 😀\n${block(second, "", "\n", compact, closed)}after 😀`;
     assertSplitMembership(original, `seed ${seed}, sample ${sample}`);
   }
 });
