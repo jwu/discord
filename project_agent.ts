@@ -103,10 +103,11 @@ function pullRequestText(value: unknown, field: "title" | "body", token?: string
   if (typeof value !== "string") return;
   const limit = field === "title" ? 240 : 1_000;
   const inputLimit = limit * 2;
-  let input = value.slice(0, inputLimit + 1);
+  let input = value.slice(0, inputLimit);
   if (value.length > inputLimit) {
-    // Discard the unfinished word at the boundary before redacting credentials and URLs.
-    input = input.slice(0, Math.max(0, input.search(/\s\S*$/)));
+    // Keep complete words or sentences before redacting credentials and URLs.
+    const boundary = input.search(/(?:\s|(?<=[。！？]))[^\s。！？]*$/);
+    input = input.slice(0, Math.max(0, boundary));
   }
   if (field === "body") input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
   const text = githubText(input.trim(), limit, token);

@@ -872,6 +872,42 @@ test("PR text is bounded before cleaning event fields and REST fields", { timeou
   } });
 });
 
+test("PR body truncation retains complete Chinese sentences without whitespace", async () => {
+  const repo = "owner/project";
+  const sentence = "本次变更更新缓存失效逻辑，避免旧数据在切换环境后继续显示";
+  const body = (ending: string) => `${`${sentence}${ending}`.repeat(100).slice(0, 1_999)}😀${sentence}`;
+  const eventSnapshot = await fetchProjectActivity([repo], { includePullRequestBody: true,
+    fetcher: async () => Response.json([{
+      id: "local-cn", type: "PullRequestEvent", created_at: fetchedAt,
+      payload: { number: 1, action: "opened", pull_request: { title: "更新缓存失效逻辑", body: body("。") } },
+    }]),
+  });
+  const local = eventSnapshot.repositories[0];
+  assert.ok("events" in local);
+  const [event] = local.events;
+  assert.ok(event.pullRequestBody?.includes(`${sentence}。`));
+  const events = [event, pullRequestEvent(repo, "remote-question", 2), pullRequestEvent(repo, "remote-exclamation", 3)];
+  const gets: number[] = [];
+  await withAgent(":memory:", [(context) => {
+    const input = summaryModelInput(context);
+    for (const [index, ending] of ["。", "？", "！"].entries()) {
+      const details = input.newEvents[index].pullRequestBody;
+      assert.ok(details.includes(`${sentence}${ending}`));
+      assert.ok(details.length <= 1_000);
+      assert.ok(details.isWellFormed());
+    }
+    return fauxAssistantMessage("该 PR 更新了缓存失效逻辑，避免切换环境后显示旧数据。");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupPullRequests: true,
+      requestId: "long-chinese", batchId: "long-chinese", attempt: 0 }), "该 PR 更新了缓存失效逻辑，避免切换环境后显示旧数据。");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    return Response.json({ ...pullRequestIdentity(repo, number), title: "更新缓存失效逻辑", body: body(number === 2 ? "？" : "！") });
+  } });
+  assert.deepEqual(gets, [2, 3]);
+});
+
 test("PR GETs use the same elapsed-time budget and preserve the details received before it expires", async ({ mock }) => {
   const repo = "owner/project";
   const events = Array.from({ length: 4 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
