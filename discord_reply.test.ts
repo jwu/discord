@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MessageType } from "discord.js";
-import { readReplyHistory, splitDiscordReply, type FetchMessage, type ReplyMessage } from "./discord_reply.ts";
+import { codeFenceBoundaries, discordReplyParts, readReplyHistory, splitDiscordReply, type FetchMessage, type ReplyMessage } from "./discord_reply.ts";
 
 function message(id: string, previous?: string, fields: Partial<ReplyMessage> = {}): ReplyMessage {
   return {
@@ -210,15 +210,100 @@ for (const [name, marker] of [["backticks", "```"], ["tildes", "~~~"]]) {
     assert.ok(parts[1].startsWith(`${opening}x${marker}\n`));
     assert.equal(parts.map((part) => part.slice(opening.length, -closing.length)).join(""), code);
   });
+
+  test(`keeps the text after ${name} on the same line when a cut would create a closing fence`, () => {
+    const opening = `${marker}ts\n`;
+    const line = `${marker}  x\n`;
+    const before = "x".repeat(1885);
+    const content = `${opening}${before}\n${line}${"y".repeat(2400)}\n${marker}`;
+    const parts = splitDiscordReply(content);
+    assert.equal(parts[0], `${opening}${before}\n${marker}`);
+    assert.ok(parts[1].startsWith(opening + line));
+    assert.ok(parts.every((part) => part.length <= 1900));
+  });
 }
 
-test("falls back to the previous newline and retains code indentation when splitting the next line", () => {
+test("retains enough code indentation when a line exceeds the budget", () => {
   const opening = "```ts\n";
   const code = `x\n${" ".repeat(1890)}\`\`\`\n${"y".repeat(2400)}`;
   const parts = splitDiscordReply(`${opening}${code}\n\`\`\``);
-  assert.equal(parts[0], `${opening}x\n\`\`\``);
-  assert.ok(parts[2].startsWith(`${opening}    \`\`\`\n`));
+  assert.ok(parts[1].startsWith(`${opening}    \`\`\`\n`));
   assert.ok(parts.every((part) => part.length <= 1900));
+});
+
+function codeMembership(content: string) {
+  const membership = Buffer.alloc(content.length);
+  let codeStart: number | undefined;
+  for (const boundary of codeFenceBoundaries(content)) {
+    if (boundary.open) codeStart = boundary.end;
+    else {
+      membership.fill(1, codeStart, boundary.start);
+      codeStart = undefined;
+    }
+  }
+  if (codeStart !== undefined) membership.fill(1, codeStart);
+  return membership;
+}
+
+function assertSplitMembership(original: string, location: string) {
+  const expected = codeMembership(original);
+  assert.ok(expected.includes(0) && expected.includes(1), location);
+  let offset = 0;
+  for (const { prefix, source, suffix } of discordReplyParts(original)) {
+    const part = prefix + source + suffix;
+    const partLocation = `${location}, offset ${offset}`;
+    assert.ok(source.length && part.trim().length && part.length <= 1900, partLocation);
+    assert.ok(source.isWellFormed() && part.isWellFormed(), partLocation);
+    assert.equal(source, original.slice(offset, offset + source.length), partLocation);
+    assert.ok(!(source.endsWith("\r") && original[offset + source.length] === "\n"), partLocation);
+    const actual = codeMembership(part).subarray(prefix.length, prefix.length + source.length);
+    assert.equal(actual.compare(expected, offset, offset + source.length), 0, partLocation);
+    offset += source.length;
+  }
+  assert.equal(offset, original.length, location);
+}
+
+test("preserves fenced code membership when a literal marker run exceeds the part limit", () => {
+  for (const marker of ["`", "~"]) {
+    const fence = marker.repeat(3);
+    const original = `${fence}ts\nx${marker.repeat(2100)}\ncode\n${fence}\nprose`;
+    assertSplitMembership(original, `overlong ${fence} run`);
+  }
+});
+
+test("preserves fenced code membership in 10,000 seeded replies", () => {
+  const seed = 0x73a4f204;
+  let state = seed;
+  function random(limit: number) {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return Math.floor(state / 0x1_0000_0000 * limit);
+  }
+  function block(character: string, language: string, newline: string, closed = true) {
+    const width = 3 + random(10);
+    const marker = character.repeat(width);
+    const literalMarker = character.repeat(width + random(4));
+    const indent = " ".repeat(random(4));
+    const opener = `${indent}${marker}${language}`;
+    const falseCloser = `${indent}${literalMarker}${" ".repeat(random(8))}😀 code`;
+    const markerAtEnd = `${"x".repeat(1850 + random(100))}😀${" ".repeat(random(6))}${literalMarker}\t`;
+    const longFalseCloser = `${indent}${literalMarker}${" ".repeat(1850 + random(100))}x😀`;
+    const nearLimit = `${"x".repeat(1850 + random(100))}😀`;
+    const longLine = `${"y".repeat(1900 + random(1000))}😀`;
+    const closer = `${indent}${character.repeat(width + random(3))}`;
+    const lines = [opener, nearLimit, falseCloser, markerAtEnd, longFalseCloser, longLine];
+    if (closed) lines.push(closer);
+    return [...lines, ""].join(newline);
+  }
+
+  for (let sample = 0; sample < 10_000; sample++) {
+    const first = random(2) ? "`" : "~";
+    const second = first === "`" ? "~" : "`";
+    const prose = `${"z".repeat(1850 + random(100))}😀${first.repeat(3 + random(10))} inline text\r\n`;
+    const language = ["ts", "javascript", "python", "c++"][random(4)];
+    const closed = random(4) !== 0;
+    const original = `${prose}${block(first, language, "\r\n")}\r\nprose 😀\n${block(second, "", "\n", closed)}after 😀`;
+    assertSplitMembership(original, `seed ${seed}, sample ${sample}`);
+  }
 });
 
 test("short answers are preserved verbatim even with a dangling code fence", () => {
