@@ -305,8 +305,10 @@ apply_files() {
       install_temp=$(mktemp "$dir/.discord-deploy.XXXXXX")
       permissions=0644
       if [[ "$index" == 0 ]]; then permissions=0600; fi
-      install -m "$permissions" -- "$record/${record_files[index]}" "$install_temp"
-      mv -Tf -- "$install_temp" "$dest"
+      if ! install -m "$permissions" -- "$record/${record_files[index]}" "$install_temp" || ! mv -Tf -- "$install_temp" "$dest"; then
+        remove_install_temp
+        return 1
+      fi
       install_temp=
     else
       rm -f -- "$dest"
@@ -413,7 +415,6 @@ remove_install_temp() {
 
 run_recovery() (
   set -e
-  trap remove_install_temp EXIT
   recover
 )
 
@@ -539,6 +540,13 @@ fi
 installing=true
 if [[ "$mode" == rollback ]]; then restore_state "$target" "${manual_state_stage:-}"; fi
 if [[ ! -d "$state_dir" ]]; then mkdir -p -m 0700 -- "$state_dir"; fi
+if [[ "$mode" == deploy && -f "$worktree/migrate_feed.ts" ]]; then
+  rollback_bytes=0
+  if [[ -d "$before/state" ]]; then rollback_bytes=$(state_copy_bytes "$before/state"); fi
+  podman run --rm --network none --userns keep-id --read-only --log-driver=none --entrypoint node \
+    -v "$candidate/settings.json:/run/discord-bot/settings.json:ro" -v "$state_dir:/state:rw" "$candidate_id" \
+    /app/migrate_feed.ts /run/discord-bot/settings.json "$rollback_bytes" || fail '共享播报库迁移失败'
+fi
 apply_files "$candidate"
 podman tag "$candidate_id" "$image:local"
 if "$egress_changed"; then

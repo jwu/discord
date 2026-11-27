@@ -3,10 +3,12 @@ import { spawn } from "node:child_process";
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { checkSettings } from "../check_settings.ts";
+import { migrateFeed } from "../migrate_feed.ts";
 import { deploy, openPrivateSettings, parseDeployArgs } from "./deploy.ts";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -22,7 +24,7 @@ const validSettings = {
   DISCORD_GUILD_ID: "123456789012345678",
   DISCORD_CHANNEL_REPOS: { "123456789012345679": ["sample/repo"] },
   DISCORD_MODEL_PROVIDER: "magpie",
-  STATE_PATH: "/state/feed.sqlite3",
+  STATE_PATH: "/state/github-discord.sqlite3",
   DISCORD_ASK_STATE_PATH: "/state/ask.sqlite3",
 };
 
@@ -161,6 +163,129 @@ async function waitForMarker(env: ReturnType<typeof fixture>, name: string) {
   }
   assert.fail(`Fixture did not reach ${name}`);
 }
+
+const channelA = "123456789012345679";
+const channelB = "123456789012345680";
+const removedChannel = "123456789012345681";
+const migrationSettings = {
+  ...validSettings,
+  DISCORD_CHANNEL_REPOS: { ...validSettings.DISCORD_CHANNEL_REPOS, [channelB]: ["sample/repo"] },
+};
+
+function seedSharedFeed(path: string, schema: "base" | "queue" | "unrouted" | "bad-check") {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE repositories (name TEXT PRIMARY KEY);
+      CREATE TABLE seen (id TEXT PRIMARY KEY CHECK (id != 'broken'));
+      INSERT INTO repositories VALUES ('sample/repo');
+      INSERT INTO seen VALUES ('seen-a'), ('seen-b');
+    `);
+    if (schema === "bad-check") db.exec("PRAGMA ignore_check_constraints = ON; INSERT INTO seen VALUES ('broken');");
+    if (schema === "unrouted") db.exec("CREATE TABLE pending_announcements (id TEXT PRIMARY KEY); INSERT INTO pending_announcements VALUES ('unknown');");
+    if (schema !== "queue") return;
+    db.exec(`
+      CREATE TABLE pending_announcements (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        events TEXT NOT NULL,
+        content TEXT,
+        attempt INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    const insert = db.prepare("INSERT INTO pending_announcements VALUES (?, ?, 'sample/repo', '[]', ?, ?)");
+    insert.run("pending-a", channelA, "private queued summary", 2);
+    insert.run("pending-b", channelB, null, 0);
+    insert.run("pending-removed", removedChannel, null, 0);
+  } finally {
+    db.close();
+  }
+}
+
+function readFeed(path: string) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const hasQueue = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'pending_announcements'").get();
+    const pending = hasQueue ? db.prepare("SELECT id FROM pending_announcements ORDER BY id").all().map(({ id }) => id) : [];
+    return {
+      repositories: db.prepare("SELECT name FROM repositories").all().map(({ name }) => name),
+      seen: db.prepare("SELECT id FROM seen ORDER BY id").all().map(({ id }) => id),
+      pending,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+test("first deployment migrates tagged pending items to separate channel databases and keeps the shared source", async (context) => {
+  const env = fixture(context);
+  const directory = dirname(env.database[0]);
+  const source = join(directory, "github-discord.sqlite3");
+  seedSharedFeed(source, "queue");
+  const original = readFileSync(source);
+  const preview = await env.run("dry-run", migrationSettings);
+  assert.equal(preview.status, 0, preview.stdout + preview.stderr);
+  assert.equal(existsSync(join(directory, `github-discord.${channelA}.sqlite3`)), false);
+  assert.equal(env.read("transitions"), "");
+  const result = await env.run("deploy", migrationSettings);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, new RegExp(`不迁移已移除频道 ${removedChannel} 的 1 项待发播报`));
+  assert.match(result.stdout, /1 项待发播报可能已尝试发送/);
+  assert.doesNotMatch(result.stdout + result.stderr, /private queued summary/);
+  for (const [channel, pending] of [[channelA, "pending-a"], [channelB, "pending-b"]]) {
+    const path = join(directory, `github-discord.${channel}.sqlite3`);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(readFeed(path), { repositories: ["sample/repo"], seen: ["seen-a", "seen-b"], pending: [pending] });
+  }
+  const first = new DatabaseSync(join(directory, `github-discord.${channelA}.sqlite3`), { readOnly: true });
+  try {
+    assert.deepEqual({ ...first.prepare("SELECT content, attempt FROM pending_announcements").get() }, { content: "private queued summary", attempt: 2 });
+  } finally {
+    first.close();
+  }
+  assert.deepEqual(readFileSync(source), original);
+  assert.deepEqual(readFeed(source).pending, ["pending-a", "pending-b", "pending-removed"]);
+});
+
+test("migration retains baseline-only history, discards unroutable queues, and skips existing channel databases", async (context) => {
+  for (const schema of ["base", "unrouted"] as const) {
+    const directory = tempDir(context);
+    const settings = join(directory, "fake-config");
+    writeFileSync(settings, JSON.stringify(migrationSettings));
+    const source = join(directory, "github-discord.sqlite3");
+    seedSharedFeed(source, schema);
+    const existing = join(directory, `github-discord.${channelA}.sqlite3`);
+    writeFileSync(existing, "keep existing channel database");
+    await migrateFeed(settings, 0n, directory);
+    assert.equal(readFileSync(existing, "utf8"), "keep existing channel database");
+    const newFeed = join(directory, `github-discord.${channelB}.sqlite3`);
+    assert.deepEqual(readFeed(newFeed), { repositories: ["sample/repo"], seen: ["seen-a", "seen-b"], pending: [] });
+    const db = new DatabaseSync(newFeed);
+    db.exec("INSERT INTO seen VALUES ('newer')");
+    db.close();
+    await migrateFeed(settings, 0n, directory);
+    assert.deepEqual(readFeed(newFeed).seen, ["newer", "seen-a", "seen-b"]);
+  }
+});
+
+test("a failed quick_check aborts migration and automatically restores the original deployment", async (context) => {
+  const env = fixture(context);
+  const directory = dirname(env.database[0]);
+  const source = join(directory, "github-discord.sqlite3");
+  seedSharedFeed(source, "bad-check");
+  const original = readFileSync(source);
+  const result = await env.run("deploy", migrationSettings);
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(env.read("migration-error"), /未通过 quick_check/);
+  assert.match(result.stderr, /共享播报库迁移失败/);
+  assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+  assert.equal(env.read("container-image"), oldId);
+  assert.equal(env.read("local-id"), oldId);
+  assert.equal(existsSync(join(env.releases, "active")), false);
+  assert.deepEqual(readFileSync(source), original);
+  assert.deepEqual(readdirSync(directory).filter((name) => name.startsWith("github-discord")), ["github-discord.sqlite3"]);
+});
 
 test("deployment accepts the stable readiness marker and manual rollback accepts the legacy log", async (context) => {
   const env = fixture(context);
@@ -422,6 +547,18 @@ test("failure partway through installation restores the live files before starti
   assert.equal(env.read(bot), "active");
   assert.equal(env.read("transitions").match(/start discord-bot.service/g)?.length, 1);
   for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
+});
+
+test("deployment and recovery both remove their temporary files when a unit rename fails twice", async (context) => {
+  const env = fixture(context);
+  env.mark("fail-install-always", "yes");
+  const result = await env.run();
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  const attempts = env.read("failed-install-temps").trim().split("\n");
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0], attempts[1]);
+  for (const path of attempts) assert.equal(existsSync(path), false, path);
+  assert.match(result.stderr, /保留恢复记录/);
 });
 
 test("a failed recovery health check keeps its backup and reports a distinct exit code", async (context) => {

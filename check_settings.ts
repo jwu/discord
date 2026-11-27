@@ -26,7 +26,8 @@ export async function checkSettings(path: string) {
       throw new Error("DISCORD_CHANNEL_REPOS 订阅配置无效");
     }
   })();
-  if (!statePathIsValid(env.STATE_PATH ?? "") || [...channels.values()].some(({ feedStatePath }) => !statePathIsValid(feedStatePath))) {
+  const sharedFeedPath = env.STATE_PATH ?? "";
+  if (!statePathIsValid(sharedFeedPath) || [...channels.values()].some(({ feedStatePath }) => !statePathIsValid(feedStatePath))) {
     throw new Error("STATE_PATH 和频道播报路径必须是 /state/ 下的绝对文件路径");
   }
   if (!statePathIsValid(env.DISCORD_ASK_STATE_PATH ?? "")) {
@@ -54,6 +55,7 @@ export async function checkSettings(path: string) {
   } else {
     throw new Error("DISCORD_MODEL_PROVIDER 必须是 openai 或 magpie");
   }
+  return { sharedFeedPath, channels };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

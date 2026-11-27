@@ -14,7 +14,7 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 在 Mac 的仓库目录使用 Node.js 24、npm 和 OpenSSH。为 `macmini-2012` 配置 SSH 别名及密钥认证，并先通过可信渠道核验目标机的主机密钥，将它加入本机的 `known_hosts`。部署使用严格主机密钥检查和非交互认证。本机配置必须是当前用户拥有的 `0600` 普通文件，经 SSH 标准输入传送。目标机的现用配置和暂存配置同样必须由部署用户拥有且权限为 `0600`。组或其他用户可写的父目录须设置 sticky 位。
 
-目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。Podman 的默认日志驱动必须支持回读，使用 `journald` 或 `k8s-file`。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。通过一键部署发布的 Release 必须在镜像中包含 `check_settings.ts`，并在 Discord Ready 初始化完成、播报启动后调用 `bot_ready.ts` 的 `logReady()` 输出就绪标记。从共享播报库升级时，先按下文完成一次[迁移](#迁移已有播报库)。
+目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。Podman 的默认日志驱动必须支持回读，使用 `journald` 或 `k8s-file`。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。通过一键部署发布的 Release 必须在镜像中包含 `check_settings.ts`，并在 Discord Ready 初始化完成、播报启动后调用 `bot_ready.ts` 的 `logReady()` 输出就绪标记。包含 `migrate_feed.ts` 的 Release 会在切换时自动迁移旧共享播报库，条件见[迁移已有播报库](#迁移已有播报库)。
 
 ```sh
 npm run deploy -- v1.2.3
@@ -77,7 +77,11 @@ Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，�
 
 ### 迁移已有播报库
 
-首次从共享播报库切换到按频道存库时，在完成 Release 检查、构建和预热后，按下面的步骤迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。
+一键部署会在 Bot 停止、状态备份完成后检查候选配置。如果 `STATE_PATH` 对应的共享播报库存在，并且候选配置中的频道还没有独立库，就在候选镜像内用 SQLite 一致性备份为该频道创建副本。已有频道库会跳过。每个副本保留仓库基线、已见事件及属于该频道的待发项，通过 `quick_check` 和历史行数校验后才会发布。已移除的频道和无法确定目标频道的待发项会留在共享库，迁移日志只记录数量和可确认的频道 ID。迁移失败会自动恢复切换前的状态。
+
+旧共享库留在配置指定的原位置，默认是 `~/.local/share/discord-bot/github-discord.sqlite3`。确认新版本的播报正常运行且各频道已使用独立库后，可手工删除旧库。删除前建议单独备份一份。
+
+使用手工部署流程时，在完成 Release 检查、构建和预热后，可按以下步骤为原频道迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制播报库。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。
 
 ```bash
 (

@@ -7,6 +7,7 @@
 !bot_settings.ts
 !check_settings.ts
 !discord_bot.ts
+!migrate_feed.ts
 !project_agent.ts
 !project_channels.ts
 !project_feed.ts
