@@ -16,6 +16,12 @@
 !project_channels.ts
 !project_feed.ts
 !project_poll.ts
+!project_prompts.ts
+!prompts/
+prompts/*
+!prompts/ask.md
+!prompts/announce.md
+!prompts/digest.md
 !deploy/
 deploy/*
 !deploy/container-entrypoint.sh

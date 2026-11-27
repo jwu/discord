@@ -4,6 +4,7 @@ import type { openProjectFeed } from "./project_feed.ts";
 
 type ProjectFeed = Pick<ReturnType<typeof openProjectFeed>, "tick" | "close"> & {
   hasUnconfirmedSends?: () => boolean;
+  hasUnsettledGenerations?: () => boolean;
 };
 
 type ProjectPollChannel = {
@@ -15,7 +16,7 @@ type ProjectPollChannel = {
 
 type ScheduledProjectChannel = ProjectPollChannel & { feed?: ProjectFeed; nextAt: number };
 
-const unconfirmedRetryIntervalSeconds = 60;
+const pendingRetryIntervalSeconds = 60;
 
 type PollOptions = {
   signal: AbortSignal;
@@ -72,14 +73,14 @@ export async function pollProjectChannels(
       onTickError(error);
     }
     signal.throwIfAborted();
-    let hasUnconfirmed = true;
+    let hasPendingWork = true;
     try {
-      hasUnconfirmed = feed.hasUnconfirmedSends?.() ?? false;
+      hasPendingWork = (feed.hasUnconfirmedSends?.() ?? false) || (feed.hasUnsettledGenerations?.() ?? false);
     } catch (error) {
       signal.throwIfAborted();
       onTickError(error);
     }
-    const interval = hasUnconfirmed ? Math.min(channel.pollIntervalSeconds, unconfirmedRetryIntervalSeconds) : channel.pollIntervalSeconds;
+    const interval = hasPendingWork ? Math.min(channel.pollIntervalSeconds, pendingRetryIntervalSeconds) : channel.pollIntervalSeconds;
     channel.nextAt = nextProjectPollAt(snapshot ? now() : fetchCompletedAt, interval);
   }
   return 0;
