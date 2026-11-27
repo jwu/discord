@@ -2,32 +2,92 @@
 
 Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd 管理。容器使用 `Network=none`、只读根文件系统、无 Linux capabilities，且没有公开端口。用户级服务只向容器提供两个 Unix socket。一个通过宿主机 `127.0.0.1:7890` 代理转发 Discord 和 GitHub 的 HTTPS 连接，另一个转发宿主机 Magpie 的 `/v1/models` 和 `/v1/chat/completions`。Magpie 部署在宿主机的 `127.0.0.1:3425`。
 
+## 正式发布门槛
+
+正式部署只使用已在 GitHub 发布的稳定 Release，版本 tag 采用 `vX.Y.Z`。部署前以 GitHub Release 的发布状态为准。
+
+1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的 `/ask` 和播报验收。
+2. 将通过验收的提交推送到 `main`，在 GitHub 发布一个指向该提交的稳定 Release。
+3. 在部署主机指定该 Release 的 tag，验证发布状态，从 tag 对应的干净源码构建和安装。发布 Release 后，由部署人员单独启动部署。
+
 ## 安装与启动
 
-需要支持 Quadlet 的 rootless Podman、宿主机 `/usr/bin/node`、Magpie 和本机代理。镜像内使用 Node.js 24。只在构建时使用宿主机网络让构建进程访问代理并下载公开依赖。服务运行时由 Quadlet 设置 `Network=none`。在仓库根目录维护正式环境的 `settings.json`。文件包含 Bot 凭据、频道订阅和运行参数，权限为 `0600`。部署时从目标主机上的工作副本运行以下命令，把这份配置安装到服务读取的位置。 [配置格式](../README.md#开发运行)
+需要支持 Quadlet 的 rootless Podman、GitHub CLI、宿主机 `/usr/bin/node`、Magpie 和本机代理。镜像使用 Node.js 24。只在构建时使用宿主机网络访问依赖，服务运行时使用 `Network=none`。在目标主机的仓库根目录维护正式环境的 `./settings.json`，文件权限为 `0600`。将下面的版本号替换为要部署的 Release，并在同一个 Bash 脚本或子 shell 中运行。 [配置格式](../README.md#开发运行)
 
-```sh
+```bash
+set -euo pipefail
+release_tag=v1.2.3
+[[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+release_ready=$(gh release view "$release_tag" --repo jwu/discord \
+  --json isDraft,isPrerelease,publishedAt \
+  --jq '(.isDraft == false and .isPrerelease == false and .publishedAt != null and .publishedAt != "")')
+if [[ "$release_ready" != true ]]; then
+  printf 'Release %s is not a published stable release\n' "$release_tag" >&2
+  exit 1
+fi
+
+git fetch origin tag "$release_tag"
+release_dir=$(mktemp -d)
+git worktree add --detach "$release_dir" "refs/tags/$release_tag"
+trap 'git worktree remove "$release_dir"' EXIT
+release_image="localhost/discord-project-bot:$release_tag"
+
 HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 \
 http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 \
-  podman build --network=host --layers -t localhost/discord-project-bot:local -f Containerfile .
+  podman build --network=host --layers -t "$release_image" \
+  -f "$release_dir/Containerfile" "$release_dir"
+
+# 新镜像先完成 keep-id 初始化，正式容器在此期间继续运行。
+podman run --rm --network none --userns keep-id --entrypoint /usr/bin/true "$release_image"
 
 install -d -m 0700 ~/.config/discord-bot ~/.local/lib/discord-bot ~/.local/share/discord-bot
 install -d -m 0755 ~/.config/systemd/user ~/.config/containers/systemd
 install -m 0600 ./settings.json ~/.config/discord-bot/settings.json
-install -m 0644 deploy/egress-relay.mjs ~/.local/lib/discord-bot/egress-relay.mjs
-install -m 0644 deploy/discord-bot-egress.service ~/.config/systemd/user/
-install -m 0644 deploy/discord-bot.container ~/.config/containers/systemd/
+install -m 0644 "$release_dir/deploy/egress-relay.mjs" ~/.local/lib/discord-bot/egress-relay.mjs
+install -m 0644 "$release_dir/deploy/discord-bot-egress.service" ~/.config/systemd/user/
+install -m 0644 "$release_dir/deploy/discord-bot.container" ~/.config/containers/systemd/
 systemctl --user daemon-reload
+podman tag "$release_image" localhost/discord-project-bot:local
 ```
 
-Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。从旧部署迁移时，将原 `DISCORD_CHANNEL_ID` 和对应订阅一起写入 `settings.json` 以沿用旧播报库。从前台或旧后台 Bot 迁移时，先停止旧进程，再把两个现有 SQLite 数据库备份到 `~/.local/share/discord-bot/`，分别命名为 `github-discord.sqlite3` 和 `discord-ask.sqlite3`。SQLite 使用 WAL 时，应通过 SQLite 的备份接口复制，或在确认 WAL 已完成检查点后复制。保留 `0600` 的权限。
+Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。问答库继续使用原路径。
+
+### 迁移已有播报库
+
+首次从共享播报库切换到按频道存库时，在完成 Release 检查、构建和预热后，按下面的步骤迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。
+
+```bash
+(
+  set -euo pipefail
+  legacy_channel_id=$(node -p 'require("node:util").parseEnv(require("node:fs").readFileSync(process.argv[1], "utf8")).DISCORD_CHANNEL_ID' "$HOME/.config/discord-bot/bot.env")
+  [[ "$legacy_channel_id" =~ ^[0-9]{17,20}$ ]]
+  node -e 'if (!Object.hasOwn(require("./settings.json").DISCORD_CHANNEL_REPOS, process.argv[1])) process.exit(1)' "$legacy_channel_id"
+  state_dir="$HOME/.local/share/discord-bot"
+  old_feed="$state_dir/github-discord.sqlite3"
+  channel_feed="$state_dir/github-discord.$legacy_channel_id.sqlite3"
+  test -f "$old_feed"
+  test ! -e "$channel_feed"
+  command -v sqlite3 >/dev/null
+  umask 077
+  backup_dir=$(mktemp -d "$state_dir/.feed-migration.XXXXXX")
+  trap 'rm -f -- "$backup_dir"/feed.sqlite3{,-wal,-shm,-journal}; rmdir -- "$backup_dir"' EXIT
+  systemctl --user stop discord-bot.service
+  (cd "$backup_dir" && sqlite3 -readonly "$old_feed" '.backup feed.sqlite3')
+  [[ "$(sqlite3 "$backup_dir/feed.sqlite3" 'PRAGMA journal_mode=DELETE; PRAGMA quick_check;')" == $'delete\nok' ]]
+  ln -T -- "$backup_dir/feed.sqlite3" "$channel_feed"
+)
+```
+
+### 启动正式服务
+
+如果该 Release 更新了出口服务或转发脚本，先运行 `systemctl --user restart discord-bot-egress.service`。然后启动或重启 Bot，并查看日志。
 
 ```sh
-systemctl --user start discord-bot.service
+systemctl --user restart discord-bot.service
 journalctl --user -u discord-bot.service -f
 ```
 
-Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需登录即可启动，需要该用户的 systemd linger，以及 Magpie 和代理也随主机启动。更新镜像后重启 `discord-bot.service`。更新出口脚本后，安装新版文件并重启 `discord-bot-egress.service`。只更新正式配置时，从仓库根目录重新运行 `install -m 0600 ./settings.json ~/.config/discord-bot/settings.json`，再重启 Bot 以加载新配置。迁移旧部署时，同步新版 Quadlet 和镜像，并在重启前执行 `systemctl --user daemon-reload`。
+Quadlet 配置随用户的 `default.target` 启动。要在主机重启后无需登录即可启动，需要该用户的 systemd linger，以及 Magpie 和代理也随主机启动。已部署的正式版本可以单独更新运行配置，从仓库根目录运行 `install -m 0600 ./settings.json ~/.config/discord-bot/settings.json`，再重启 Bot。此操作沿用当前正式版本的镜像。
 
 ## 验收
 

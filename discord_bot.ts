@@ -32,6 +32,10 @@ async function main() {
   if (!Number.isInteger(interval) || interval < 60 || interval > 2_147_483) {
     throw new Error("POLL_INTERVAL_SECONDS 必须是 60 到 2147483 之间的整数");
   }
+  const announcementMaxAgeMinutes = env.ANNOUNCEMENT_MAX_AGE_MINUTES ? Number(env.ANNOUNCEMENT_MAX_AGE_MINUTES) : undefined;
+  if (announcementMaxAgeMinutes !== undefined && (!Number.isSafeInteger(announcementMaxAgeMinutes) || announcementMaxAgeMinutes < 1)) {
+    throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
+  }
   const githubToken = env.GITHUB_TOKEN?.trim();
   const { models, model } = await configureBotModels(env);
   const agent = await openProjectAgent({
@@ -139,6 +143,8 @@ async function main() {
           statePath: subscription.feedStatePath,
           channelId: channel.id,
           repos: subscription.repos,
+          announcementTypes: subscription.announcementTypes,
+          maxEventAgeMinutes: announcementMaxAgeMinutes,
           summarize: agent.summarize,
           publish: ({ content, nonce }) => channel.send({ content: discordText(content), nonce, enforceNonce: true }),
           onError: (repo, reason) => console.error(`频道 ${channel.id} 的 ${repo} 播报暂未完成 (${reason})`),

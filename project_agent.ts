@@ -5,7 +5,8 @@ import type { Models } from "@earendil-works/pi-ai/models";
 
 export type ProjectEvent = {
   id: string;
-  type: "PushEvent" | "PullRequestEvent" | "IssuesEvent" | "ReleaseEvent";
+  type: "PushEvent" | "PullRequestEvent" | "IssuesEvent" | "ReleaseEvent"
+    | "IssueCommentEvent" | "PullRequestReviewCommentEvent" | "CommitCommentEvent";
   url: string;
   at?: string;
   actor?: string;
@@ -15,6 +16,9 @@ export type ProjectEvent = {
   title?: string;
   merged?: boolean;
   tag?: string;
+  commentBody?: string;
+  commentTarget?: "issue" | "pull_request" | "commit";
+  filePath?: string;
 };
 
 type RepositoryActivity = { repo: string; events: ProjectEvent[] } | { repo: string; unavailable: string };
@@ -29,7 +33,11 @@ type AgentRequest = { requestId: string; signal: AbortSignal };
 type AskInput = { question: string; githubSnapshot: ProjectSnapshot };
 type AnnouncementInput = { repository: string; newEvents: ProjectEvent[] };
 type AskRequest = AgentRequest & { sessionKey: string; question: string; snapshot: ProjectSnapshot };
-export type SummarizeRequest = AgentRequest & { repo: string; events: ProjectEvent[] };
+export type SummarizeRequest = AgentRequest & {
+  repo: string;
+  events: ProjectEvent[];
+  announcementTypes?: readonly ProjectEvent["type"][];
+};
 
 type FetchOptions = {
   signal?: AbortSignal;
@@ -106,8 +114,8 @@ export async function openProjectAgent({ statePath, models, model }: AgentOption
       input: { question, githubSnapshot: snapshot },
       instructions: answerInstructions,
     }),
-    summarize: ({ repo, events, requestId, signal }: SummarizeRequest) => run({
-      sessionKey: `announce:${repo}`,
+    summarize: ({ repo, events, announcementTypes, requestId, signal }: SummarizeRequest) => run({
+      sessionKey: announcementTypes ? `announce:${repo}:${[...announcementTypes].sort().join(",")}` : `announce:${repo}`,
       requestId,
       input: { repository: repo, newEvents: events },
       signal,
@@ -173,6 +181,30 @@ function summarizeEvent(repo: string, value: unknown): ProjectEvent | undefined 
       const issue = record(data.issue);
       const number = readNumber(issue?.number);
       return { ...info, type, number, title: readString(issue?.title), url: number === undefined ? base : `${base}/issues/${number}` };
+    }
+    case "IssueCommentEvent":
+    case "PullRequestReviewCommentEvent":
+    case "CommitCommentEvent": {
+      const comment = record(data.comment);
+      const commentId = readNumber(comment?.id);
+      const commentBody = readString(comment?.body)?.trim().slice(0, 1000).toWellFormed() || undefined;
+      if (type === "CommitCommentEvent") {
+        const sha = commitSha(comment?.commit_id);
+        const url = sha ? `${base}/commit/${sha}${commentId === undefined ? "" : `#commitcomment-${commentId}`}` : base;
+        return { ...info, type, url, commentBody, commentTarget: "commit" };
+      }
+      const isReview = type === "PullRequestReviewCommentEvent";
+      const subject = record(isReview ? data.pull_request : data.issue);
+      const isPullRequest = isReview || Boolean(record(subject?.pull_request));
+      const number = readNumber(subject?.number);
+      const anchor = commentId === undefined ? "" : isReview ? `#discussion_r${commentId}` : `#issuecomment-${commentId}`;
+      const url = number === undefined ? base : `${base}/${isPullRequest ? "pull" : "issues"}/${number}${anchor}`;
+      return {
+        ...info, type, url, number, commentBody,
+        title: readString(subject?.title),
+        commentTarget: isPullRequest ? "pull_request" : "issue",
+        filePath: isReview ? readString(comment?.path) : undefined,
+      };
     }
     case "ReleaseEvent": {
       const release = record(data.release);

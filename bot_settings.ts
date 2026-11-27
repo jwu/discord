@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 const stringSettings = new Set([
-  "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "DISCORD_CHANNEL_ID", "GITHUB_TOKEN",
+  "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "GITHUB_TOKEN",
   "DISCORD_MODEL_PROVIDER", "DISCORD_ASK_MODEL", "OPENAI_API_KEY", "MAGPIE_BASE_URL", "MAGPIE_API_KEY",
   "STATE_PATH", "DISCORD_ASK_STATE_PATH",
 ]);
@@ -31,8 +31,8 @@ export function readBotSettings(path: string | undefined) {
     if (stringSettings.has(key)) {
       if (typeof value !== "string") throw new Error(`settings.json 中的 ${key} 必须是字符串`);
       env[key] = value;
-    } else if (key === "POLL_INTERVAL_SECONDS") {
-      if (!Number.isSafeInteger(value)) throw new Error("settings.json 中的 POLL_INTERVAL_SECONDS 必须是整数");
+    } else if (key === "POLL_INTERVAL_SECONDS" || key === "ANNOUNCEMENT_MAX_AGE_MINUTES") {
+      if (!Number.isSafeInteger(value)) throw new Error(`settings.json 中的 ${key} 必须是整数`);
       env[key] = String(value);
     } else if (key === "MAGPIE_ALLOW_UNLISTED_MODEL") {
       if (typeof value !== "boolean") throw new Error("settings.json 中的 MAGPIE_ALLOW_UNLISTED_MODEL 必须是布尔值");

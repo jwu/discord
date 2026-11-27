@@ -1,9 +1,26 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, parse } from "node:path";
+import type { ProjectEvent } from "./project_agent.ts";
+
+const announcementEventTypes = {
+  push: "PushEvent",
+  issues: "IssuesEvent",
+  pull_request: "PullRequestEvent",
+  release: "ReleaseEvent",
+  issue_comment: "IssueCommentEvent",
+  pull_request_review_comment: "PullRequestReviewCommentEvent",
+  commit_comment: "CommitCommentEvent",
+} as const satisfies Record<string, ProjectEvent["type"]>;
+
+export const defaultAnnouncementTypes = [
+  announcementEventTypes.push, announcementEventTypes.issues,
+  announcementEventTypes.pull_request, announcementEventTypes.release,
+] as const;
 
 export type ProjectChannel = {
   repos: readonly string[];
+  announcementTypes?: readonly ProjectEvent["type"][];
   feedStatePath: string;
   askScope: string;
 };
@@ -29,15 +46,37 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
     }
   }
 
-  function addChannel(id: string, values: string[], feedStatePath: string, setting: string) {
+  function addChannel(id: string, subscription: unknown, feedStatePath: string, setting: string) {
     if (!/^\d{17,20}$/.test(id)) throw new Error(`${setting} 必须使用 Discord 频道 ID`);
     if (channels.has(id)) throw new Error(`频道 ${id} 重复配置了仓库订阅`);
+    let values = subscription;
+    let announcementTypes: ProjectChannel["announcementTypes"];
+    if (subscription && typeof subscription === "object" && !Array.isArray(subscription)) {
+      if (Object.keys(subscription).some((key) => key !== "repos" && key !== "events")) {
+        throw new Error(`${setting} 中频道 ${id} 的订阅对象只支持 repos 和 events`);
+      }
+      values = "repos" in subscription ? subscription.repos : undefined;
+      if ("events" in subscription) {
+        const names = subscription.events;
+        if (!Array.isArray(names) || !names.every((name): name is keyof typeof announcementEventTypes =>
+          typeof name === "string" && Object.hasOwn(announcementEventTypes, name))) {
+          throw new Error(`${setting} 中频道 ${id} 的 events 必须是数组，支持 ${Object.keys(announcementEventTypes).join(", ")}`);
+        }
+        const types = [...new Set(names.map((name) => announcementEventTypes[name]))];
+        if (types.length !== defaultAnnouncementTypes.length || defaultAnnouncementTypes.some((type) => !types.includes(type))) {
+          announcementTypes = types;
+        }
+      }
+    }
+    if (!Array.isArray(values) || !values.every((repo) => typeof repo === "string")) {
+      throw new Error(`${setting} 中频道 ${id} 的仓库必须是字符串数组`);
+    }
     const repos = [...new Set(values.map((repo) => repo.trim().toLowerCase()))];
     if (!repos.length || !repos.every((repo) => /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(repo) && !/\/\.{1,2}$/.test(repo))) {
       throw new Error(`${setting} 必须为每个频道配置至少一个有效的 owner/repo`);
     }
     const askScope = createHash("sha256").update(JSON.stringify([...repos].sort())).digest("hex");
-    channels.set(id, { repos, feedStatePath, askScope });
+    channels.set(id, { repos, announcementTypes, feedStatePath, askScope });
   }
 
   if (channelRepos === undefined && !subscriptionsFile && (legacyChannel || legacyRepos || !subscriptions)) {
@@ -49,20 +88,17 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
     try {
       channelRepos = JSON.parse(subscriptions);
     } catch {
-      throw new Error(`${setting} 必须提供 JSON 对象，键为频道 ID，值为仓库数组`);
+      throw new Error(`${setting} 必须提供以频道 ID 为键的 JSON 对象`);
     }
   }
   if (channelRepos !== undefined) {
     if (!channelRepos || typeof channelRepos !== "object" || Array.isArray(channelRepos) || Object.keys(channelRepos).length === 0) {
-      throw new Error(`${setting} 必须提供非空 JSON 对象，键为频道 ID，值为仓库数组`);
+      throw new Error(`${setting} 必须提供以频道 ID 为键的非空 JSON 对象`);
     }
-    for (const [id, repos] of Object.entries(channelRepos)) {
-      if (!Array.isArray(repos) || !repos.every((repo) => typeof repo === "string")) {
-        throw new Error(`${setting} 中频道 ${id} 的仓库必须是字符串数组`);
-      }
+    for (const [id, subscription] of Object.entries(channelRepos)) {
       const channelStatePath = id === legacyChannel || statePath === ":memory:" ? statePath
         : join(stateFile.dir, `${stateFile.name}.${id}${stateFile.ext || ".sqlite3"}`);
-      addChannel(id, repos, channelStatePath, setting);
+      addChannel(id, subscription, channelStatePath, setting);
     }
   }
   if (legacyChannel && !channels.has(legacyChannel)) {

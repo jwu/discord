@@ -106,12 +106,12 @@ test("the shared agent announces only new events and retries a saved Discord sen
     fetchedAt,
     repositories: [
       { repo, events: [
-        { id: "newest", type: "IssuesEvent", action: "opened", url },
-        { id: "ignored", type: "PullRequestEvent", action: "labeled", url },
-        { id: "newer", type: "PushEvent", url },
-        { id: "from-python", type: "PushEvent", url },
+        { id: "newest", type: "IssuesEvent", action: "opened", at: fetchedAt, url },
+        { id: "ignored", type: "PullRequestEvent", action: "labeled", at: fetchedAt, url },
+        { id: "newer", type: "PushEvent", at: fetchedAt, url },
+        { id: "from-python", type: "PushEvent", at: fetchedAt, url },
       ] },
-      { repo: "owner/first-poll", events: [{ id: "baseline", type: "PushEvent", url: "https://github.com/owner/first-poll" }] },
+      { repo: "owner/first-poll", events: [{ id: "baseline", type: "PushEvent", at: fetchedAt, url: "https://github.com/owner/first-poll" }] },
     ],
   };
   const outputs: { content: string; nonce: string }[] = [];
@@ -202,6 +202,12 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [extra]: ["owner/shared", "owner/extra"] }),
   });
   assert.equal(subscriptions.get(extra)?.askScope, reordered.get(extra)?.askScope);
+  const filtered = projectChannels({}, { [extra]: { repos: ["owner/extra", "owner/shared"], events: ["issues", "issues"] } });
+  assert.equal(filtered.get(extra)?.askScope, subscriptions.get(extra)?.askScope);
+  assert.deepEqual(filtered.get(extra)?.announcementTypes, ["IssuesEvent"]);
+  for (const events of [["commits"], "push", null]) {
+    assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 必须是数组/);
+  }
   const narrowed = projectChannels({
     ...env,
     DISCORD_CHANNEL_REPOS: JSON.stringify({ [extra]: ["owner/shared"] }),
@@ -223,11 +229,11 @@ test("settings.json supplies subscriptions, native JSON values, and model creden
   const settings = {
     DISCORD_BOT_TOKEN: "test-bot-token",
     DISCORD_GUILD_ID: "123456789012345679",
-    DISCORD_CHANNEL_ID: channel,
-    DISCORD_CHANNEL_REPOS: { [channel]: ["owner/project"] },
+    DISCORD_CHANNEL_REPOS: { [channel]: { repos: ["owner/project"], events: ["pull_request"] } },
     DISCORD_MODEL_PROVIDER: "openai",
     OPENAI_API_KEY: "test-model-key-from-file",
     POLL_INTERVAL_SECONDS: 60,
+    ANNOUNCEMENT_MAX_AGE_MINUTES: 75,
     MAGPIE_ALLOW_UNLISTED_MODEL: false,
     STATE_PATH: join(directory, "feed.sqlite3"),
   };
@@ -237,14 +243,20 @@ test("settings.json supplies subscriptions, native JSON values, and model creden
     const { env, channelRepos } = readBotSettings(file);
     assert.equal(env.DISCORD_BOT_TOKEN, settings.DISCORD_BOT_TOKEN);
     assert.equal(env.POLL_INTERVAL_SECONDS, "60");
+    assert.equal(env.ANNOUNCEMENT_MAX_AGE_MINUTES, "75");
     assert.equal(env.MAGPIE_ALLOW_UNLISTED_MODEL, "false");
     const route = projectChannels(env, channelRepos).get(channel);
     assert.deepEqual(route?.repos, ["owner/project"]);
-    assert.equal(route?.feedStatePath, settings.STATE_PATH);
+    assert.deepEqual(route?.announcementTypes, ["PullRequestEvent"]);
+    assert.equal(route?.feedStatePath, join(directory, `feed.${channel}.sqlite3`));
     const { models } = await configureBotModels(env);
     assert.equal((await models.getAuth("openai"))?.auth.apiKey, settings.OPENAI_API_KEY);
     await writeFile(file, JSON.stringify({ ...settings, DISCORD_GUILD_ID: 123456 }));
     assert.throws(() => readBotSettings(file), /DISCORD_GUILD_ID 必须是字符串/);
+    await writeFile(file, JSON.stringify({ ...settings, ANNOUNCEMENT_MAX_AGE_MINUTES: "75" }));
+    assert.throws(() => readBotSettings(file), /ANNOUNCEMENT_MAX_AGE_MINUTES 必须是整数/);
+    await writeFile(file, JSON.stringify({ ...settings, DISCORD_CHANNEL_ID: channel }));
+    assert.throws(() => readBotSettings(file), /未知的配置字段/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -276,26 +288,29 @@ test("a subscription file supplies the routes while retaining the existing chann
   }
 });
 
-test("a shared repository announces once per subscribed channel while other events stay in their own channel", async () => {
+test("overlapping subscriptions filter announcements per channel and keep deduplication independent", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-routes-"));
   const first = "123456789012345678";
   const second = "123456789012345679";
+  const paused = "123456789012345680";
   const shared = "owner/shared";
   const privateRepo = "owner/private";
-  const routes = projectChannels({
-    STATE_PATH: join(directory, "feed.sqlite3"),
-    DISCORD_CHANNEL_REPOS: JSON.stringify({ [first]: [shared, privateRepo], [second]: [shared] }),
+  const routes = projectChannels({ STATE_PATH: join(directory, "feed.sqlite3") }, {
+    [first]: [shared, privateRepo],
+    [second]: { repos: [shared], events: ["issues", "push"] },
+    [paused]: { repos: [shared], events: [] },
   });
   const outputs: { channel: string; content: string; nonce: string }[] = [];
   const signal = AbortSignal.timeout(10_000);
   const feeds: ReturnType<typeof openProjectFeed>[] = [];
   try {
-    for (const [channel, { repos, feedStatePath }] of routes) {
+    for (const [channel, { repos, feedStatePath, announcementTypes }] of routes) {
       feeds.push(openProjectFeed({
         statePath: feedStatePath,
         channelId: channel,
         repos,
-        summarize: async ({ repo }) => repo,
+        announcementTypes,
+        summarize: async ({ repo, events }) => `${repo}: ${events.map(({ type }) => type).join(", ")}`,
         publish: async (message) => outputs.push({ channel, ...message }),
         onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
       }));
@@ -306,22 +321,224 @@ test("a shared repository announces once per subscribed channel while other even
     };
     const snapshot: ProjectSnapshot = {
       fetchedAt,
-      repositories: [shared, privateRepo].map((repo) => ({ repo, events: [
-        { id: repo, type: "PushEvent", url: `https://github.com/${repo}` },
-      ] })),
+      repositories: [
+        { repo: shared, events: [
+          { id: "release", type: "ReleaseEvent", action: "published", at: fetchedAt, url: `https://github.com/${shared}` },
+          { id: "label", type: "IssuesEvent", action: "labeled", at: fetchedAt, url: `https://github.com/${shared}` },
+          { id: "pr", type: "PullRequestEvent", action: "closed", at: fetchedAt, url: `https://github.com/${shared}` },
+          { id: "issue", type: "IssuesEvent", action: "opened", at: fetchedAt, url: `https://github.com/${shared}` },
+          { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${shared}` },
+        ] },
+        { repo: privateRepo, events: [{ id: "private-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${privateRepo}` }] },
+      ],
     };
     for (const feed of feeds) await feed.tick(baseline, signal);
     assert.equal(outputs.length, 0);
     for (const feed of feeds) await feed.tick(snapshot, signal);
     for (const feed of feeds) await feed.tick(snapshot, signal);
     assert.deepEqual(outputs.map(({ channel, content }) => [channel, content]), [
-      [first, shared], [first, privateRepo], [second, shared],
+      [first, `${shared}: PushEvent, IssuesEvent, PullRequestEvent, ReleaseEvent`],
+      [first, `${privateRepo}: PushEvent`],
+      [second, `${shared}: PushEvent, IssuesEvent`],
     ]);
     assert.notEqual(outputs[0].nonce, outputs[2].nonce);
   } finally {
     for (const feed of feeds) feed.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("narrowing a subscription removes excluded queued events and regenerates mixed summaries", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-filter-queue-"));
+  const agentPath = join(directory, "agent.sqlite3");
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const pushOnly = "owner/push-only";
+  const url = `https://github.com/${repo}`;
+  const signal = AbortSignal.timeout(10_000);
+  const baseline: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [] }, { repo: pushOnly, events: [] }] };
+  const snapshot: ProjectSnapshot = { fetchedAt, repositories: [
+    { repo, events: [
+      { id: "kept-issue", type: "IssuesEvent", action: "opened", at: fetchedAt, url },
+      { id: "excluded-push", type: "PushEvent", at: fetchedAt, url },
+    ] },
+    { repo: pushOnly, events: [{ id: "only-push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${pushOnly}` }] },
+  ] };
+  const failures: string[] = [];
+  const attempts: { content: string; nonce: string }[] = [];
+  const options = { statePath, channelId: "channel", repos: [repo, pushOnly], onError: (name: string) => failures.push(name) };
+  try {
+    await withAgent(agentPath, [fauxAssistantMessage([fauxText("old mixed summary")]), fauxAssistantMessage([fauxText("old push summary")])], async (agent) => {
+      const feed = openProjectFeed({
+        ...options,
+        summarize: agent.summarize,
+        publish: async (message) => {
+          attempts.push(message);
+          throw new Error("Discord send failed");
+        },
+      });
+      try {
+        await feed.tick(baseline, signal);
+        await feed.tick(snapshot, signal);
+      } finally {
+        feed.close();
+      }
+    });
+    assert.deepEqual(failures, [repo, pushOnly]);
+
+    await withAgent(agentPath, [(context) => {
+      const messages = JSON.stringify(context.messages);
+      assert.match(messages, /kept-issue/);
+      assert.doesNotMatch(messages, /excluded-push|old mixed summary/);
+      return fauxAssistantMessage([fauxText("only issue summary")]);
+    }], async (agent) => {
+      const feed = openProjectFeed({
+        ...options, announcementTypes: ["IssuesEvent"], summarize: agent.summarize,
+        publish: async (message) => attempts.push(message),
+      });
+      try {
+        await feed.tick(snapshot, signal);
+      } finally {
+        feed.close();
+      }
+    });
+    const restored = openProjectFeed({
+      ...options,
+      summarize: async () => assert.fail("previously seen events should stay seen"),
+      publish: async (message) => attempts.push(message),
+    });
+    try {
+      await restored.tick(snapshot, signal);
+    } finally {
+      restored.close();
+    }
+    assert.deepEqual(failures, [repo, pushOnly]);
+    assert.deepEqual(attempts.map(({ content }) => content), ["old mixed summary", "old push summary", "only issue summary"]);
+    assert.notEqual(attempts[0].nonce, attempts[2].nonce);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("broadcasts skip old GitHub events and discard an expired part of a batch on retry", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-age-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const url = `https://github.com/${repo}`;
+  const signal = AbortSignal.timeout(10_000);
+  const snapshot: ProjectSnapshot = { fetchedAt: "2026-01-02T00:00:00Z", repositories: [{ repo, events: [
+    { id: "recent", type: "PushEvent", at: "2026-01-01T23:50:00Z", url },
+    { id: "at-original-cutoff", type: "PushEvent", at: "2026-01-01T23:00:00Z", url },
+    { id: "old-unseen-push", type: "PushEvent", at: "2025-12-31T00:00:00Z", url },
+    { id: "unknown-time", type: "PushEvent", url },
+  ] }] };
+  const requests: string[][] = [];
+  const attempts: string[] = [];
+  const errors: string[] = [];
+  const options = {
+    statePath, channelId: "channel", repos: [repo],
+    summarize: async ({ events }: { events: { id: string }[] }) => {
+      const ids = events.map(({ id }) => id);
+      requests.push(ids);
+      return ids.join(",");
+    },
+    onError: (_repo: string, reason: string) => errors.push(reason),
+  };
+  try {
+    const first = openProjectFeed({
+      ...options,
+      publish: async ({ content }) => {
+        attempts.push(content);
+        throw new Error("Discord send failed");
+      },
+    });
+    try {
+      await first.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await first.tick(snapshot, signal);
+    } finally {
+      first.close();
+    }
+    const retry = openProjectFeed({ ...options, maxEventAgeMinutes: 30, publish: async ({ content }) => attempts.push(content) });
+    try {
+      const later = { ...snapshot, fetchedAt: "2026-01-02T00:20:00Z" };
+      await retry.tick(later, signal);
+      await retry.tick(later, signal);
+    } finally {
+      retry.close();
+    }
+    assert.deepEqual(requests, [["at-original-cutoff", "recent"], ["recent"]]);
+    assert.deepEqual(attempts, ["at-original-cutoff,recent", "recent"]);
+    assert.deepEqual(errors, ["Error"]);
+    const store = new DatabaseSync(statePath, { readOnly: true });
+    try {
+      assert.equal(store.prepare("SELECT count(*) AS total FROM seen").get()?.total, 4);
+      assert.equal(store.prepare("SELECT count(*) AS total FROM pending_announcements").get()?.total, 0);
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("GitHub comments retain their targets and only opted-in created comments are announced", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const sha = "a".repeat(40);
+  const snapshot = await fetchProjectActivity([repo], { fetcher: async () => Response.json([
+    { id: "issue", type: "IssueCommentEvent", created_at: fetchedAt, payload: {
+      action: "created", issue: { number: 7 }, comment: { id: 21, body: " Issue details " },
+    } },
+    { id: "discussion", type: "IssueCommentEvent", created_at: fetchedAt, payload: {
+      action: "created", issue: { number: 8, pull_request: {} }, comment: { id: 22, body: "PR discussion" },
+    } },
+    { id: "inline", type: "PullRequestReviewCommentEvent", created_at: fetchedAt, payload: {
+      action: "created", pull_request: { number: 8 }, comment: { id: 23, body: "Inline review", path: "src/bot.ts" },
+    } },
+    { id: "commit", type: "CommitCommentEvent", created_at: fetchedAt, payload: {
+      action: "created", comment: { id: 24, body: "x".repeat(1100), commit_id: sha },
+    } },
+    { id: "edited", type: "IssueCommentEvent", created_at: fetchedAt, payload: {
+      action: "edited", issue: { number: 7 }, comment: { id: 21, body: "Edited text" },
+    } },
+  ]) });
+  const [activity] = snapshot.repositories;
+  assert.ok("events" in activity);
+  assert.deepEqual(activity.events.map(({ url, commentTarget }) => [url, commentTarget]), [
+    [`${base}/issues/7#issuecomment-21`, "issue"],
+    [`${base}/pull/8#issuecomment-22`, "pull_request"],
+    [`${base}/pull/8#discussion_r23`, "pull_request"],
+    [`${base}/commit/${sha}#commitcomment-24`, "commit"],
+    [`${base}/issues/7#issuecomment-21`, "issue"],
+  ]);
+  assert.equal(activity.events[0].commentBody, "Issue details");
+  assert.equal(activity.events[2].filePath, "src/bot.ts");
+  assert.equal(activity.events[3].commentBody?.length, 1000);
+
+  const defaultChannel = "123456789012345678";
+  const commentChannel = "123456789012345679";
+  const subscriptions = projectChannels({ STATE_PATH: ":memory:" }, {
+    [defaultChannel]: [repo],
+    [commentChannel]: { repos: [repo], events: ["issue_comment", "pull_request_review_comment", "commit_comment"] },
+  });
+  const published: { channel: string; content: string }[] = [];
+  const signal = AbortSignal.timeout(10_000);
+  for (const [channelId, route] of subscriptions) {
+    const feed = openProjectFeed({
+      statePath: route.feedStatePath, channelId, repos: route.repos, announcementTypes: route.announcementTypes,
+      summarize: async ({ events }) => events.map(({ id }) => id).join(","),
+      publish: async ({ content }) => published.push({ channel: channelId, content }),
+      onError: (name, reason) => assert.fail(`${name}: ${reason}`),
+    });
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ ...snapshot, fetchedAt }, signal);
+      await feed.tick({ ...snapshot, fetchedAt }, signal);
+    } finally {
+      feed.close();
+    }
+  }
+  assert.deepEqual(published, [{ channel: commentChannel, content: "commit,inline,discussion,issue" }]);
 });
 
 test("GitHub activity includes source links and distinguishes unavailable repositories", async () => {

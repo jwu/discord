@@ -36,7 +36,8 @@ npm start -- ./settings.test.json
 | --- | --- |
 | `GITHUB_TOKEN` | 提高 GitHub 请求额度，或读取凭据有权访问的仓库。频道成员可以通过播报和 `/ask` 看到该频道订阅的仓库动态。 |
 | `POLL_INTERVAL_SECONDS` | 两轮播报轮询之间的等待间隔，默认 300 秒，最小 60 秒。 |
-| `STATE_PATH` | 播报状态和待发队列 SQLite 路径，默认 `github-discord.sqlite3`。 |
+| `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报允许的事件时长上限，单位为分钟，默认 60。 |
+| `STATE_PATH` | 播报 SQLite 的基础路径，默认 `github-discord.sqlite3`。每个频道的文件名会加入频道 ID。 |
 | `DISCORD_ASK_STATE_PATH` | Pi Durable 的对话和任务 SQLite 路径，默认 `discord-ask.sqlite3`。 |
 | `DISCORD_MODEL_PROVIDER` | `openai` 或 `magpie`，默认 `openai`。 |
 | `DISCORD_ASK_MODEL` | 播报和问答共用的模型 ID。OpenAI 默认 `gpt-5-mini`，Magpie 默认 `group/workhorse`。 |
@@ -48,13 +49,46 @@ npm start -- ./settings.test.json
 
 ## 频道订阅
 
-在 `settings.json` 的 `DISCORD_CHANNEL_REPOS` 中，键是同一服务器内的 Discord 频道 ID，值是该频道订阅的 `owner/repo` 数组。正式部署由 Quadlet 只读挂载对应的 `settings.json`。
+在 `settings.json` 的 `DISCORD_CHANNEL_REPOS` 中，键是同一服务器内的 Discord 频道 ID。值可以是 `owner/repo` 数组，也可以是带 `repos` 和 `events` 的订阅对象。正式部署由 Quadlet 只读挂载对应的 `settings.json`。
 
 同一个仓库可以出现在多个频道的订阅中。Bot 每轮只拉取该仓库一次，各频道独立判断哪些事件需要播报。频道首次订阅仓库时先建立基线。`/ask` 只查询提问频道订阅的仓库，未配置的频道会收到私密提示。
 
-迁移时，把原频道和仓库纳入 `DISCORD_CHANNEL_REPOS`，并在 `settings.json` 中保留 `DISCORD_CHANNEL_ID` 和 `STATE_PATH`，原频道就会沿用已见事件和待发队列。其他频道在同一目录使用带频道 ID 的独立播报库，例如 `github-discord.123456789012345680.sqlite3`。全新部署可省略 `DISCORD_CHANNEL_ID`。
+每个频道使用独立的播报 SQLite 文件。例如，`STATE_PATH` 是 `github-discord.sqlite3` 时，频道 `123456789012345680` 使用 `github-discord.123456789012345680.sqlite3`。迁移旧部署时，把已有播报库备份到原频道对应的文件名，以沿用已见事件和待发队列。[迁移步骤](docs/container-deployment.md#迁移已有播报库)
 
 升级后首次提问会开启新的问答上下文。之后修改频道的订阅仓库集合时也会开启新上下文，以避免沿用已移除仓库的旧问答。为私有仓库配置订阅时，频道的访问权限决定谁能看到播报和回答。
+
+### 播报事件
+
+在频道订阅里设置 `events`，选择要播报的事件类型。同一个仓库可以在不同频道使用不同的列表。
+
+```json
+{
+  "DISCORD_CHANNEL_REPOS": {
+    "123456789012345679": {
+      "repos": ["cli/cli", "astral-sh/uv"],
+      "events": ["issues", "pull_request"]
+    },
+    "123456789012345680": {
+      "repos": ["cli/cli"],
+      "events": ["push", "release"]
+    }
+  }
+}
+```
+
+| `events` 值 | 播报内容 |
+| --- | --- |
+| `push` | GitHub 推送事件。一次推送可包含多个 commit，摘要附提交或比较链接。 |
+| `issues` | Issue 新建、重开、关闭。 |
+| `pull_request` | PR 新建、重开、关闭。事件明确标记已合并时，摘要会注明。 |
+| `release` | GitHub Release 或预发行版本发布。 |
+| `issue_comment` | Issue 或 PR 讨论区新增评论。 |
+| `pull_request_review_comment` | PR diff 上新增行内评论。 |
+| `commit_comment` | commit 上新增评论。 |
+
+省略 `events` 或沿用仓库数组时，默认播报 Push、Issue、PR 和 Release。各类评论通过 `events` 单独启用，播报会使用 GitHub 提供的评论内容和原文链接。设为 `[]` 可以暂停该频道的播报，`/ask` 仍可查询订阅仓库。重启后应用新配置，未发出的旧批次也会按新规则过滤。重新启用事件类型时，Bot 不补发已见过的事件。
+
+每轮以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。待发队列在后续轮询也会过滤过期事件，混合批次仅用剩余事件重新生成摘要。`/ask` 继续查询 GitHub 返回的近期事件。 GitHub Events 可能延迟到达，较短的时限会略过更多延迟事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
 ## 测试环境联调
 
@@ -64,7 +98,7 @@ npm start -- ./settings.test.json
 
 ## 状态与重启
 
-从旧播报服务迁移时，先停止旧进程，再在 `settings.json` 中沿用原来的 `STATE_PATH`。新服务可以读取旧库的仓库基线和已见事件记录，也可以继续使用原来的问答会话库。每份状态只由一个 Bot 实例写入。
+问答会话库可以继续使用原来的 `DISCORD_ASK_STATE_PATH`。每份状态只由一个 Bot 实例写入。
 
 待播报事件和生成后的摘要都会落盘。发送失败后会重试已保存的摘要，并复用 Discord 消息 nonce。Discord 只在有限时间内按 nonce 去重。如果 Discord 已接受消息，但进程在确认成功前中断且超出该窗口后才重试，可能出现重复播报。Pi Durable 会保留问答上下文，重启时尚未发送的 Discord 交互回复不会自动补发。
 
@@ -72,4 +106,4 @@ npm start -- ./settings.test.json
 
 ## 部署
 
-Rootless Podman 部署步骤见 [Discord Bot 容器部署](docs/container-deployment.md)。网络与权限边界见 [Discord 服务与 Agent 部署安全](docs/deployment-security.md)。
+正式部署以 GitHub 已发布的稳定 Release 为入口。测试服验收通过后发布版本，再由部署人员从该 Release 的 tag 构建和部署。[正式发布与容器部署](docs/container-deployment.md#正式发布门槛) · [网络与权限边界](docs/deployment-security.md)
