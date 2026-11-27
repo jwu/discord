@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+# Keep preflight commands from consuming the configuration on SSH stdin.
+exec 8<&0 </dev/null
+
+mode=$1
+checkout=$2
+tag=$3
+bot=discord-bot.service
+egress=discord-bot-egress.service
+image=localhost/discord-project-bot
+state_dir=$HOME/.local/share/discord-bot
+releases=$HOME/.local/share/discord-bot-releases
+config_dir=$HOME/.config
+record_files=(settings.json discord-bot.container discord-bot-egress.service egress-relay.mjs)
+live_files=(
+  "$config_dir/discord-bot/settings.json"
+  "$config_dir/containers/systemd/discord-bot.container"
+  "$config_dir/systemd/user/discord-bot-egress.service"
+  "$HOME/.local/lib/discord-bot/egress-relay.mjs"
+)
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+private_settings() {
+  [[ -f "$1" && ! -L "$1" && $(stat -c '%u:%a' -- "$1") == "$uid:600" ]]
+}
+
+check_dir() {
+  local dir=$1
+  if [[ -e "$dir" || -L "$dir" ]]; then
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] ||
+      fail "目录不可由部署用户安全写入：$dir"
+  fi
+  if [[ "$dir" != "$HOME" ]]; then check_dir "${dir%/*}"; fi
+}
+
+check_state() {
+  if [[ -d "$state_dir" ]]; then
+    local unsafe
+    unsafe=$(find "$state_dir" ! -type d ! -type f -print -quit) || return 1
+    [[ -z "$unsafe" ]] || fail '状态目录只能包含普通文件和目录'
+  fi
+}
+
+preflight() {
+  local cmd arch rootless release_ready origin path
+  for cmd in uname id podman loginctl systemctl node git flock stat find mktemp date cat cp cmp install mkdir mv rm grep sleep; do
+    command -v "$cmd" >/dev/null || fail "目标机缺少命令：$cmd"
+  done
+  if [[ "$mode" != rollback ]]; then command -v gh >/dev/null || fail '目标机缺少 gh'; fi
+  [[ $(uname -s) == Linux ]] || fail '目标主机必须运行 Linux'
+  arch=$(uname -m)
+  case "$arch" in x86_64|aarch64) ;; *) fail "目标主机架构不受支持：$arch" ;; esac
+  printf '目标机架构：%s\n' "$arch"
+  uid=$(id -u)
+  rootless=$(podman info --format '{{.Host.Security.Rootless}}') || fail '无法读取目标机 Podman 信息'
+  [[ "$uid" != 0 && "$rootless" == true ]] || fail '请使用 rootless Podman 的部署用户'
+  [[ $(loginctl show-user "$uid" --property=Linger --value) == yes ]] || fail '部署用户必须启用 systemd linger'
+  systemctl --user show --property=Version --value >/dev/null || fail '无法连接用户级 systemd'
+  node -e 'const fs = require("node:fs"); fs.accessSync("/usr/bin/node", fs.constants.X_OK)' >/dev/null 2>&1 ||
+    fail '出口服务需要可执行的 /usr/bin/node'
+  node --input-type=module -e '
+    import { connect } from "node:net";
+    await Promise.all([7890, 3425].map((port) => new Promise((resolve, reject) => {
+      const socket = connect(port, "127.0.0.1");
+      socket.setTimeout(3000, () => socket.destroy(new Error()));
+      socket.on("error", reject);
+      socket.on("connect", () => { socket.destroy(); resolve(); });
+    })));
+  ' >/dev/null 2>&1 || fail '代理 127.0.0.1:7890 或 Magpie 127.0.0.1:3425 不可连接'
+  [[ ${XDG_CONFIG_HOME:-$config_dir} == "$config_dir" && ${XDG_DATA_HOME:-$HOME/.local/share} == "$HOME/.local/share" ]] ||
+    fail '目标机必须使用 Quadlet 单元所依赖的默认 XDG 配置和数据目录'
+  check_dir "$state_dir"
+  check_dir "$releases"
+  if [[ -d "$releases" && $(stat -c '%a' -- "$releases") != 700 ]]; then fail '发布记录目录必须是 0700'; fi
+  for path in "${live_files[@]}"; do
+    check_dir "${path%/*}"
+    if [[ -e "$path" || -L "$path" ]]; then
+      [[ -f "$path" && ! -L "$path" && -O "$path" && -r "$path" ]] || fail "部署文件不可安全读取：$path"
+    fi
+  done
+  check_state
+  [[ -d "$checkout" && $(git -C "$checkout" rev-parse --show-toplevel) == "$(cd "$checkout" && pwd -P)" ]] ||
+    fail '目标路径必须是 Git checkout 的根目录'
+  if [[ "$mode" != rollback ]]; then
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '只接受稳定版 tag（vX.Y.Z）'
+    origin=$(git -C "$checkout" remote get-url origin)
+    case "${origin%.git}" in
+      git@github.com:jwu/discord|https://github.com/jwu/discord|ssh://git@github.com/jwu/discord) ;;
+      *) fail '目标 checkout 的 origin 必须指向 GitHub 的 jwu/discord 仓库' ;;
+    esac
+    release_ready=$(gh release view "$tag" --repo jwu/discord --json isDraft,isPrerelease,publishedAt \
+      --jq '(.isDraft == false and .isPrerelease == false and .publishedAt != null and .publishedAt != "")') || fail '无法核实 GitHub Release'
+    [[ "$release_ready" == true ]] || fail '该 GitHub Release 尚未作为稳定版发布'
+  fi
+}
+
+read_pointers() {
+  current_name=-
+  previous_name=-
+  if [[ ! -e "$releases/active" ]]; then return; fi
+  [[ -f "$releases/active" && ! -L "$releases/active" ]] || fail '发布指针必须是普通文件'
+  local current_key previous_key name
+  {
+    read -r current_key current_name
+    read -r previous_key previous_name
+  } < "$releases/active" || fail '无法读取发布指针'
+  [[ "$current_key" == current && "$previous_key" == previous ]] || fail '发布指针格式无效'
+  for name in "$current_name" "$previous_name"; do
+    if [[ "$name" == - ]]; then continue; fi
+    [[ "$name" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|legacy|uninstalled)-[0-9]{8}T[0-9]{6}Z\.[a-zA-Z0-9]+$ &&
+      -d "$releases/$name" && ! -L "$releases/$name" ]] || fail '发布指针引用的记录无效'
+  done
+}
+
+prepare_candidate() {
+  cat <&8 > "$stage/settings.json"
+  exec 8<&-
+  private_settings "$stage/settings.json" || fail '目标机暂存配置必须是部署用户拥有的 0600 普通文件'
+  git -C "$checkout" fetch origin tag "$tag"
+  git -C "$checkout" worktree add --detach "$worktree" "refs/tags/$tag"
+  HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 \
+  http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 \
+    podman build --network=host --layers --iidfile "$stage/image-id" -f "$worktree/Containerfile" "$worktree"
+  IFS= read -r candidate_id < "$stage/image-id" || [[ -n "$candidate_id" ]]
+  [[ -n "$candidate_id" ]] || fail '候选镜像缺少镜像 ID'
+  candidate_id=$(podman image inspect --format '{{.Id}}' "$candidate_id")
+  # keep-id also warms up the rootless user namespace before the switch.
+  podman run --rm --network none --userns keep-id --read-only --entrypoint node \
+    -v "$stage/settings.json:/run/discord-bot/settings.json:ro" "$candidate_id" \
+    /app/check_settings.ts /run/discord-bot/settings.json >/dev/null 2>&1 || fail '候选镜像配置校验失败'
+}
+
+new_record() {
+  local record at
+  at=$(date -u +%Y%m%dT%H%M%SZ) || return 1
+  record=$(mktemp -d "$releases/$1-$at.XXXXXX") || return 1
+  printf '%s\n' "$1" > "$record/tag" || return 1
+  printf '%s\n' "$at" > "$record/recorded-at" || return 1
+  printf '%s\n' "$record"
+}
+
+pin_image() {
+  printf '%s\n' "$2" > "$1/image-id"
+  podman tag "$2" "$image:record-${1##*/}"
+}
+
+local_image_id() {
+  local status=0
+  podman image exists "$image:local" || status=$?
+  case "$status" in
+    0) podman image inspect --format '{{.Id}}' "$image:local" ;;
+    1) ;;
+    *) return "$status" ;;
+  esac
+}
+
+capture_live() {
+  local live_tag index
+  live_id=$(local_image_id)
+  if [[ -z "$live_id" ]]; then
+    live_tag=uninstalled
+  elif [[ "$current_name" != - && $(< "$releases/$current_name/image-id") == "$live_id" ]]; then
+    live_tag=$(< "$releases/$current_name/tag")
+  else
+    live_tag=$(podman image inspect --format '{{range .RepoTags}}{{println .}}{{end}}' "$live_id" |
+      grep -E '^localhost/discord-project-bot:v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+    live_tag=${live_tag%%$'\n'*}
+    live_tag=${live_tag##*:}
+    live_tag=${live_tag:-legacy}
+  fi
+  before=$(new_record "$live_tag")
+  if [[ -n "$live_id" ]]; then pin_image "$before" "$live_id"; fi
+  for index in "${!record_files[@]}"; do
+    if [[ -f ${live_files[index]} ]]; then install -m 0600 -- "${live_files[index]}" "$before/${record_files[index]}"; fi
+  done
+  was_bot_active=false
+  was_egress_active=false
+  if systemctl --user is-active --quiet "$bot"; then was_bot_active=true; fi
+  if systemctl --user is-active --quiet "$egress"; then was_egress_active=true; fi
+}
+
+complete_record() {
+  local file
+  for file in image-id "${record_files[@]}"; do
+    [[ -f "$1/$file" && ! -L "$1/$file" ]] || return 1
+  done
+  private_settings "$1/settings.json"
+}
+
+stop_unit() {
+  local load_state
+  load_state=$(systemctl --user show --property=LoadState --value "$1") || [[ "$load_state" == not-found ]]
+  if [[ "$load_state" != not-found ]]; then systemctl --user stop "$1"; fi
+}
+
+apply_files() {
+  local record=$1 index dest dir temporary permissions
+  for index in "${!record_files[@]}"; do
+    dest=${live_files[index]}
+    if [[ -f "$record/${record_files[index]}" ]]; then
+      dir=${dest%/*}
+      if [[ ! -d "$dir" ]]; then mkdir -p -m 0700 -- "$dir"; fi
+      temporary=$(mktemp "$dir/.discord-deploy.XXXXXX")
+      permissions=0644
+      if [[ "$index" == 0 ]]; then permissions=0600; fi
+      if ! install -m "$permissions" -- "$record/${record_files[index]}" "$temporary" || ! mv -Tf -- "$temporary" "$dest"; then
+        rm -f -- "$temporary"
+        return 1
+      fi
+    else
+      rm -f -- "$dest"
+    fi
+  done
+  systemctl --user daemon-reload
+}
+
+restore_state() {
+  local record=$1 moved=false
+  if [[ ! -d "$record/state" && ! -d "$state_dir" ]]; then return; fi
+  # Stage on the same filesystem as the live state for directory renames.
+  state_stage=$(mktemp -d "${state_dir%/*}/.discord-state.XXXXXX")
+  if [[ -d "$record/state" ]]; then cp -a -- "$record/state" "$state_stage/restored"; fi
+  if [[ -d "$state_dir" ]]; then
+    mv -T -- "$state_dir" "$state_stage/displaced"
+    moved=true
+  fi
+  if [[ -d "$state_stage/restored" ]] && ! mv -T -- "$state_stage/restored" "$state_dir"; then
+    if "$moved"; then mv -T -- "$state_stage/displaced" "$state_dir"; fi
+    fail "无法恢复状态目录，临时副本保留在 $state_stage"
+  fi
+  rm -rf -- "$state_stage"
+}
+
+reset_start_limit() {
+  # systemd may not have loaded an inactive unit on a fresh installation.
+  systemctl --user reset-failed "$1" 2>/dev/null || true
+}
+
+healthy_start() {
+  local invocation current restarts container check steady=0
+  reset_start_limit "$bot"
+  systemctl --user start "$bot"
+  invocation=$(systemctl --user show --property=InvocationID --value "$bot")
+  [[ "$invocation" =~ ^[0-9a-f]{32}$ && "$invocation" != 00000000000000000000000000000000 ]] ||
+    fail '无法取得本次 Bot 启动的 systemd ID'
+  container=$(podman inspect --type container --format '{{.Id}}' discord-project-bot)
+  [[ "$container" =~ ^[0-9a-f]{64}$ ]] || fail '无法取得本次启动的 Bot 容器 ID'
+  for ((check = 0; check <= 60; check++)); do
+    current=$(systemctl --user show --property=InvocationID --value "$bot")
+    restarts=$(systemctl --user show --property=NRestarts --value "$bot")
+    [[ "$current" == "$invocation" && "$restarts" == 0 ]] || fail 'Bot 在健康检查期间发生重启'
+    systemctl --user is-active --quiet "$bot" || fail 'Bot 在健康检查期间停止'
+    systemctl --user is-active --quiet "$egress" || fail '出口服务在健康检查期间停止'
+    if ((steady > 0)) || podman logs "$container" 2>/dev/null |
+      grep -E '^已在服务器 [0-9]{17,20} 注册 /ask，播报及问答频道为 [0-9]{17,20}(, [0-9]{17,20})*$' >/dev/null; then
+      steady=$((steady + 1))
+      if ((steady == 6)); then return 0; fi
+    fi
+    if ((check < 60)); then sleep 2; fi
+  done
+  fail 'Bot 未在健康检查窗口内达到稳定就绪状态'
+}
+
+recover() {
+  stop_unit "$bot"
+  if "$installing"; then
+    if "$egress_changed"; then stop_unit "$egress"; fi
+    restore_state "$before"
+    apply_files "$before"
+    if [[ -n "$live_id" ]]; then
+      podman tag "$live_id" "$image:local"
+    else
+      local failed_id
+      failed_id=$(local_image_id)
+      if [[ -n "$failed_id" ]]; then podman untag "$failed_id" "$image:local"; fi
+    fi
+  fi
+  if "$was_egress_active" && ! systemctl --user is-active --quiet "$egress"; then
+    reset_start_limit "$egress"
+    systemctl --user start "$egress"
+  fi
+  if "$was_bot_active"; then
+    healthy_start
+    printf '已恢复原部署并通过健康检查。\n'
+  else
+    printf '已恢复切换前的文件、镜像和状态。原 Bot 未运行，服务保持停止。\n'
+  fi
+}
+
+cleanup() {
+  local status=$? recovery_status=0
+  trap - EXIT
+  trap '' HUP INT TERM PIPE
+  set +e
+  if "$switching" && ! grep -Fx "current ${candidate##*/}" "$releases/active" >/dev/null 2>&1; then
+    printf '切换或健康检查失败，开始恢复原部署。\n' >&2
+    # Keep recovery independent of the SSH stdout/stderr pipes.
+    (set -e; recover) > "$before/recovery.log" 2>&1
+    recovery_status=$?
+    cat "$before/recovery.log"
+    if ((recovery_status == 0)); then
+      status=2
+    else
+      printf '原部署恢复或健康检查失败。保留恢复记录：%s\n' "$before" >&2
+      status=3
+    fi
+  fi
+  if [[ -d "$worktree" ]]; then
+    git -C "$checkout" worktree remove --force "$worktree" || printf '请检查未能移除的临时 worktree：%s\n' "$worktree" >&2
+  fi
+  rm -rf -- "$stage"
+  exit "$status"
+}
+
+case "$mode" in deploy|dry-run|rollback) ;; *) fail '未知部署模式' ;; esac
+preflight
+mkdir -p -m 0700 -- "$releases"
+exec 9>> "$releases/.lock"
+flock -n 9 || { printf '已有部署或回滚操作持有锁\n' >&2; exit 75; }
+read_pointers
+stage=$(mktemp -d /tmp/discord-bot-deploy.XXXXXX)
+worktree=$stage/worktree
+switching=false
+installing=false
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [[ "$mode" == rollback ]]; then
+  [[ "$previous_name" != - ]] || fail '没有可手动恢复的上一套部署'
+  target=$releases/$previous_name
+  complete_record "$target" || fail '上一套发布记录不完整'
+  tag=$(< "$target/tag")
+  candidate_id=$(< "$target/image-id")
+  podman image exists "$candidate_id" || fail '上一套部署的镜像不可用'
+else
+  prepare_candidate
+  if [[ "$mode" == dry-run ]]; then
+    printf '%s 已通过远程预检、原生构建和配置校验。\n' "$tag"
+    exit 0
+  fi
+fi
+
+candidate=$(new_record "$tag")
+if [[ "$mode" == rollback ]]; then
+  for file in "${record_files[@]}"; do install -m 0600 -- "$target/$file" "$candidate/$file"; done
+else
+  install -m 0600 -- "$stage/settings.json" "$candidate/settings.json"
+  for file in "${record_files[@]:1}"; do install -m 0600 -- "$worktree/deploy/$file" "$candidate/$file"; done
+fi
+private_settings "$candidate/settings.json" || fail '候选发布记录中的配置权限无效'
+pin_image "$candidate" "$candidate_id"
+capture_live
+
+next_previous=-
+if complete_record "$before"; then next_previous=${before##*/}; fi
+egress_changed=true
+if "$was_egress_active" && cmp -s "$before/discord-bot-egress.service" "$candidate/discord-bot-egress.service" &&
+  cmp -s "$before/egress-relay.mjs" "$candidate/egress-relay.mjs"; then
+  egress_changed=false
+fi
+
+switching=true
+stop_unit "$bot"
+check_state
+if [[ -d "$state_dir" ]]; then cp -a -- "$state_dir" "$before/state"; fi
+installing=true
+if [[ "$mode" == rollback ]]; then restore_state "$target"; fi
+if [[ ! -d "$state_dir" ]]; then mkdir -p -m 0700 -- "$state_dir"; fi
+apply_files "$candidate"
+podman tag "$candidate_id" "$image:local"
+if "$egress_changed"; then
+  reset_start_limit "$egress"
+  systemctl --user restart "$egress"
+fi
+healthy_start
+if [[ "$mode" == deploy ]]; then podman tag "$candidate_id" "$image:$tag"; fi
+
+# Both pointers change in one rename, after the candidate is healthy.
+pointers=$(mktemp "$releases/.active.XXXXXX")
+printf 'current %s\nprevious %s\n' "${candidate##*/}" "$next_previous" > "$pointers"
+mv -Tf -- "$pointers" "$releases/active"
+switching=false
+printf '%s 已生效并通过健康检查。发布记录：%s\n' "$tag" "$candidate"

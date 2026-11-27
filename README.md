@@ -106,4 +106,4 @@ npm start -- ./settings.test.json
 
 ## 部署
 
-正式部署以 GitHub 已发布的稳定 Release 为入口。测试服验收通过后发布版本，再由部署人员从该 Release 的 tag 构建和部署。[正式发布与容器部署](docs/container-deployment.md#正式发布门槛) · [网络与权限边界](docs/deployment-security.md)
+正式部署以 GitHub 已发布的稳定 Release 为入口。测试服验收通过后发布版本，再由部署人员从该 Release 的 tag 构建和部署。[从 Mac 一键部署](docs/container-deployment.md#从-mac-一键部署) · [正式发布与容器部署](docs/container-deployment.md#正式发布门槛) · [网络与权限边界](docs/deployment-security.md)

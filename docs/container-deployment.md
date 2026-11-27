@@ -8,9 +8,30 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 1. 运行 `npm run typecheck` 和 `npm test`，在测试服完成这次变更涉及的 `/ask` 和播报验收。
 2. 将通过验收的提交推送到 `main`，在 GitHub 发布一个指向该提交的稳定 Release。
-3. 在部署主机指定该 Release 的 tag，验证发布状态，从 tag 对应的干净源码构建和安装。发布 Release 后，由部署人员单独启动部署。
+3. 发布 Release 后，由部署人员指定 tag 并启动部署。目标主机验证发布状态，从 tag 对应的干净源码构建和安装。
 
-## 安装与启动
+## 从 Mac 一键部署
+
+在 Mac 的仓库目录使用 Node.js 24、npm 和 OpenSSH。为 `macmini-2012` 配置 SSH 别名及密钥认证，并先通过可信渠道核验目标机的主机密钥，将它加入本机的 `known_hosts`。部署使用严格主机密钥检查和非交互认证。本机配置必须是当前用户拥有的 `0600` 普通文件，经 SSH 标准输入传送。
+
+目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。候选 Release 需包含镜像里的 `check_settings.ts`。从共享播报库升级时，先按下文完成一次[迁移](#迁移已有播报库)。
+
+```sh
+npm run deploy -- v1.2.3
+npm run deploy -- v1.2.3 --dry-run
+npm run deploy -- v1.2.3 --host macmini-2012 --remote-dir /home/jwu/dev/jwu/discord --settings ./settings.json
+npm run deploy -- --rollback
+```
+
+`--host`、`--remote-dir` 和 `--settings` 的默认值如上。`--dry-run` 会预检、在目标机原生构建候选镜像，并在候选镜像内离线校验暂存配置。临时配置和 worktree 会清除，构建缓存可供后续部署复用。运行中的服务、安装文件和发布指针保持原状。
+
+正式切换会停止 Bot，复制整个状态目录，再替换配置、单元和转发脚本，更新 `:local` 镜像标签并启动服务。镜像更新会使用当前启动的容器 ID 检查 `/ask` 注册日志，要求 Bot 和出口服务保持 active、Bot 的 systemd 启动 ID 保持一致且自动重启计数为零。启动后的健康检查窗口约为两分钟，就绪后还会在窗口内连续观察至少十秒。
+
+发布记录和备份保存在目标机的 `~/.local/share/discord-bot-releases/`（`0700`）。`active` 文件中的 `current` 和 `previous` 两行分别指向当前记录和上一次切换前的记录。后者的 `state/` 保存停机时复制的整个状态目录，包括存在的 `.sqlite3`、`-wal` 和 `-shm` 文件。`--rollback` 会还原上一套文件、镜像和状态，并把撤下的一套保存为新的 `previous`。切换失败会恢复切换前的状态。恢复数据库会丢弃备份之后的写入，失败窗口内已发出的播报可能重发。全新安装失败时会清除本次的启动文件、`:local` 标签以及新建的状态，并让服务保持停止。首次在已有手工部署上运行时会备份正在使用的版本。
+
+退出码 `0` 表示操作通过，`1` 表示预检、准备失败或没有可回滚的记录，`2` 表示切换失败且已恢复，`3` 表示恢复或恢复后的健康检查失败，`75` 表示有其他部署持锁。出现 `3` 时保留日志中指明的恢复记录和状态副本。发布记录保留历史配置和凭据。需要释放空间时，在目标机获取发布目录 `.lock` 的排他锁，保留 `active` 引用的两套记录及任何仍需用于故障恢复的记录，再删除其余记录目录和对应的 `localhost/discord-project-bot:record-<目录名>` 镜像标签。
+
+## 安装与启动（手工备用方案）
 
 需要支持 Quadlet 的 rootless Podman、GitHub CLI、宿主机 `/usr/bin/node`、Magpie 和本机代理。镜像使用 Node.js 24。只在构建时使用宿主机网络访问依赖，服务运行时使用 `Network=none`。在目标主机的仓库根目录维护正式环境的 `./settings.json`，文件权限为 `0600`。将下面的版本号替换为要部署的 Release，并在同一个 Bash 脚本或子 shell 中运行。 [配置格式](../README.md#开发运行)
 

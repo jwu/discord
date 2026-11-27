@@ -4,6 +4,7 @@
 !package-lock.json
 !bot_models.ts
 !bot_settings.ts
+!check_settings.ts
 !discord_bot.ts
 !project_agent.ts
 !project_channels.ts
