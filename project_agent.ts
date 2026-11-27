@@ -112,10 +112,11 @@ function digestMessage(content: string, omitted: DigestInput["omitted"]) {
   let footer = `\n\n另有 ${omitted.total} 条事件未逐条列出。`;
   const additionalRepos = (count: number) => count ? `\n及另外 ${count} 个仓库。` : "";
   let listed = 0;
-  for (const { repo, count, url } of omitted.byRepository.slice(0, digestFooterRepoLimit)) {
+  for (const { repo, count, url } of omitted.byRepository) {
+    if (listed === digestFooterRepoLimit) break;
     const line = `\n- ${repo}：${count} 条，<${url}>`;
     const remaining = omitted.byRepository.length - listed - 1;
-    if ((footer + line + additionalRepos(remaining)).length > digestFooterLimit) break;
+    if ((footer + line + additionalRepos(remaining)).length > digestFooterLimit) continue;
     footer += line;
     listed++;
   }

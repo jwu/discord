@@ -410,9 +410,10 @@ const digestCases = [
   { size: 51, repoCount: 2, overflow: [[0, 1]] },
   { size: 55, repoCount: 2, overflow: [[4, 3], [3, 2]] },
   { size: 65, repoCount: 15, overflow: Array.from({ length: 15 }, (_, index) => [14 - index, 1]) },
+  { size: 53, repoCount: 3, overflow: [[2, 1], [1, 1], [0, 1]], firstOverflowUrl: `https://github.com/${"owner/long-repo/".repeat(80)}` },
 ];
 
-for (const { size, repoCount, overflow } of digestCases) test(`a ${size}-event digest publishes the reserved footer and clears its SQLite window`, async () => {
+for (const { size, repoCount, overflow, firstOverflowUrl } of digestCases) test(`a ${size}-event digest publishes the reserved footer and clears its SQLite window`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-large-digest-"));
   const statePath = join(directory, "feed.sqlite3");
   const repos = Array.from({ length: repoCount }, (_, index) => `owner/repo-${index}`);
@@ -429,6 +430,7 @@ for (const { size, repoCount, overflow } of digestCases) test(`a ${size}-event d
     };
     return { repo, event };
   });
+  if (firstOverflowUrl) issues[2].event.url = firstOverflowUrl;
   const counts = overflow.map(([index, count]) => ({ repo: issues[index].repo, count, url: issues[index].event.url }));
   const response: FauxResponseFactory = (context) => {
     const instructions = JSON.stringify(context.messages.filter((message) => message.role === "system"));
@@ -451,7 +453,12 @@ for (const { size, repoCount, overflow } of digestCases) test(`a ${size}-event d
     await withAgent(":memory:", [response], async (agent) => {
       const feed = openProjectFeed({
         statePath, channelId: "123456789012345678", repos, announcementIntervals: new Map([["IssuesEvent", 60]]), now: () => now,
-        summarize: agent.summarize, summarizeDigest: agent.summarizeDigest,
+        summarize: agent.summarize,
+        summarizeDigest: async (request) => agent.summarizeDigest(firstOverflowUrl ? {
+          ...request,
+          events: request.events.map((entry) => entry.repo === repos[2] && entry.event === issues[2].event
+            ? { ...entry, event: { ...entry.event, url: firstOverflowUrl } } : entry),
+        } : request),
         publish: async ({ content }) => published.push(content),
         onError: (source, reason) => assert.fail(`${source}: ${reason}`),
       });
@@ -466,6 +473,12 @@ for (const { size, repoCount, overflow } of digestCases) test(`a ${size}-event d
         assert.equal(published.length, 1);
         if (omittedCount === 0) {
           assert.equal(published[0], modelText);
+        } else if (firstOverflowUrl) {
+          assert.match(published[0], /owner\/repo-0/);
+          assert.match(published[0], /owner\/repo-1/);
+          assert.doesNotMatch(published[0], /long-repo/);
+          assert.match(published[0], /及另外 1 个仓库/);
+          assert.ok(published[0].length <= 1900);
         } else {
           const [body, ...footer] = published[0].split("\n");
           assert.deepEqual(footer, [
