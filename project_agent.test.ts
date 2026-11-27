@@ -9,7 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
-import { fetchProjectActivity, openProjectAgent, type ProjectSnapshot } from "./project_agent.ts";
+import { fetchProjectActivity, openProjectAgent, type ProjectEvent, type ProjectSnapshot } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
 import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
@@ -310,37 +310,202 @@ test("overlapping retries keep the original nonce when the timed-out send is lat
   }
 });
 
-test("migration preserves the nonce and summary of a legacy pending send", async () => {
+for (const revision of ["118d2cb", "09a367b"]) test(`migration from ${revision} preserves seen events, summary and nonce across repeated opens`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-migration-"));
   const statePath = join(directory, "feed.sqlite3");
   const repo = "owner/project";
+  const hasSending = revision === "09a367b";
   const id = "a".repeat(64);
+  const later = "2026-01-02T00:00:00.000Z";
+  const savedEvent = { id: "push", type: "PushEvent" as const, at: fetchedAt, url: `https://github.com/${repo}` };
+  const seenEvent = { ...savedEvent, id: "seen", at: later };
   const sent: { content: string; nonce: string }[] = [];
   try {
     {
       using store = new DatabaseSync(statePath);
       store.exec(`
+        CREATE TABLE repositories (name TEXT PRIMARY KEY);
+        CREATE TABLE seen (id TEXT PRIMARY KEY);
         CREATE TABLE pending_announcements (
           id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, repo TEXT NOT NULL,
           events TEXT NOT NULL, content TEXT, attempt INTEGER NOT NULL DEFAULT 0
+          ${hasSending ? ", sending INTEGER NOT NULL DEFAULT 0" : ""}
         );
       `);
-      const events = [{ id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}` }];
-      store.prepare("INSERT INTO pending_announcements VALUES (?, ?, ?, ?, ?, 0)")
-        .run(id, "channel", repo, JSON.stringify(events), "legacy summary");
+      store.prepare("INSERT INTO repositories VALUES (?)").run(repo);
+      store.prepare("INSERT INTO seen VALUES (?), (?)").run(savedEvent.id, seenEvent.id);
+      store.prepare("INSERT INTO pending_announcements (id, channel_id, repo, events, content) VALUES (?, ?, ?, ?, ?)")
+        .run(id, "channel", repo, JSON.stringify([savedEvent]), "legacy summary");
+      if (hasSending) store.prepare("UPDATE pending_announcements SET sending = 1 WHERE id = ?").run(id);
     }
-    const feed = openProjectFeed({
+    const options: Parameters<typeof openProjectFeed>[0] = {
       statePath, channelId: "channel", repos: [repo],
+      announcementIntervals: new Map([["PushEvent", 60]]),
       summarize: async () => assert.fail("the legacy summary should be reused"),
+      summarizeDigest: async () => assert.fail("recorded events should stay seen"),
       publish: async (message) => sent.push(message),
       onError: (repo, reason) => assert.fail(`${repo}: ${reason}`),
-    });
-    try {
-      await feed.tick({ fetchedAt: "2026-01-02T00:00:00.000Z", repositories: [] }, AbortSignal.timeout(1_000));
-    } finally {
-      feed.close();
+    };
+    openProjectFeed(options).close();
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const feed = openProjectFeed(options);
+      try {
+        await feed.tick({ fetchedAt: later, repositories: [{ repo, events: [seenEvent] }] }, AbortSignal.timeout(1_000));
+      } finally {
+        feed.close();
+      }
     }
     assert.deepEqual(sent, [{ content: "legacy summary", nonce: id.slice(0, 24) }]);
+    using store = new DatabaseSync(statePath, { readOnly: true });
+    assert.equal(store.prepare("SELECT count(*) AS total FROM seen").get()?.total, 2);
+    assert.equal(store.prepare("SELECT count(*) AS total FROM digest_windows").get()?.total, 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the durable agent isolates announcement histories by mode, channel, digest event type, and repository scope", async () => {
+  const repo = "owner/project";
+  const channelId = "123456789012345678";
+  const otherChannel = "123456789012345679";
+  const signal = AbortSignal.timeout(10_000);
+  const expectEvents = (...ids: string[]): FauxResponseFactory => (context) => {
+    const requests = context.messages.filter((message) => message.role === "user");
+    assert.equal(requests.length, ids.length);
+    for (const [index, request] of requests.entries()) assert.ok(JSON.stringify(request).includes(ids[index]));
+    return fauxAssistantMessage([fauxText("summary")]);
+  };
+  await withAgent(":memory:", [
+    expectEvents("legacy-first"), expectEvents("immediate-first"), expectEvents("digest-first"),
+    expectEvents("other-digest"), expectEvents("other-immediate"), expectEvents("issue-digest"), expectEvents("narrowed-digest"),
+    expectEvents("digest-first", "digest-next"), expectEvents("immediate-first", "immediate-next"), expectEvents("legacy-first", "legacy-next"),
+  ], async (agent) => {
+    const event = (id: string, type: ProjectEvent["type"]): ProjectEvent => ({ id, type, url: `https://github.com/${repo}`, at: fetchedAt });
+    async function immediate(id: string, channelId?: string) {
+      assert.equal(await agent.summarize({
+        repo, channelId, announcementTypes: ["PushEvent"], events: [event(id, "PushEvent")], requestId: id, signal,
+      }), "summary");
+    }
+    const repos = [repo, "owner/other"];
+    async function digest(id: string, channelId: string, eventType: ProjectEvent["type"], scope = repos) {
+      assert.equal(await agent.summarizeDigest({
+        channelId, repos: scope, eventType, events: [{ repo, event: event(id, eventType) }], requestId: id, signal,
+      }), "summary");
+    }
+    await immediate("legacy-first");
+    await immediate("immediate-first", channelId);
+    await digest("digest-first", channelId, "PushEvent");
+    await digest("other-digest", otherChannel, "PushEvent");
+    await immediate("other-immediate", otherChannel);
+    await digest("issue-digest", channelId, "IssuesEvent");
+    await digest("narrowed-digest", channelId, "PushEvent", [repo]);
+    await digest("digest-next", channelId, "PushEvent", repos.toReversed());
+    await immediate("immediate-next", channelId);
+    await immediate("legacy-next");
+  });
+});
+
+const digestCases = [
+  { size: 50, repoCount: 2, overflow: [] },
+  { size: 51, repoCount: 2, overflow: [[0, 1]] },
+  { size: 55, repoCount: 2, overflow: [[4, 3], [3, 2]] },
+  { size: 65, repoCount: 15, overflow: Array.from({ length: 15 }, (_, index) => [14 - index, 1]) },
+  { size: 53, repoCount: 3, overflow: [[2, 1], [1, 1], [0, 1]], firstOverflowUrl: `https://github.com/${"owner/long-repo/".repeat(80)}` },
+];
+
+for (const { size, repoCount, overflow, firstOverflowUrl } of digestCases) test(`a ${size}-event digest publishes the reserved footer and clears its SQLite window`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-large-digest-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repos = Array.from({ length: repoCount }, (_, index) => `owner/repo-${index}`);
+  const signal = AbortSignal.timeout(10_000);
+  const start = Date.parse(fetchedAt);
+  const omittedCount = size - 50;
+  const modelText = repoCount > 2 ? "字".repeat(2200) : "模型生成的汇总";
+  let now = start + size * 1000;
+  const issues = Array.from({ length: size }, (_, index) => {
+    const repo = repos[index % repos.length];
+    const event: ProjectEvent = {
+      id: `issue-${index}`, type: "IssuesEvent", action: "opened", at: new Date(start + index * 1000).toISOString(),
+      url: `https://github.com/${repo}/issues/${index + 1}`,
+    };
+    return { repo, event };
+  });
+  if (firstOverflowUrl) issues[2].event.url = firstOverflowUrl;
+  const counts = overflow.map(([index, count]) => ({ repo: issues[index].repo, count, url: issues[index].event.url }));
+  const response: FauxResponseFactory = (context) => {
+    const instructions = JSON.stringify(context.messages.filter((message) => message.role === "system"));
+    assert.match(instructions, /Group related changes by repository/);
+    assert.match(instructions, /application adds the overflow footer separately/);
+    assert.match(instructions, /under 1500 characters/);
+    const user = context.messages.findLast((message) => message.role === "user");
+    assert.ok(user);
+    const body = typeof user.content === "string" ? user.content : user.content.find((part) => part.type === "text")?.text;
+    assert.ok(body);
+    const input = JSON.parse(body);
+    assert.equal(input.eventType, "IssuesEvent");
+    assert.deepEqual(input.newEvents, issues.slice(omittedCount).reverse());
+    assert.deepEqual(input.omitted, omittedCount > 0 ? { total: omittedCount, byRepository: counts } : undefined);
+    return fauxAssistantMessage([fauxText(modelText)]);
+  };
+  const published: string[] = [];
+  const repositories = repos.map((repo) => ({ repo, events: issues.filter((issue) => issue.repo === repo).map(({ event }) => event).reverse() }));
+  try {
+    await withAgent(":memory:", [response], async (agent) => {
+      const feed = openProjectFeed({
+        statePath, channelId: "123456789012345678", repos, announcementIntervals: new Map([["IssuesEvent", 60]]), now: () => now,
+        summarize: agent.summarize,
+        summarizeDigest: async (request) => agent.summarizeDigest(firstOverflowUrl ? {
+          ...request,
+          events: request.events.map((entry) => entry.repo === repos[2] && entry.event === issues[2].event
+            ? { ...entry, event: { ...entry.event, url: firstOverflowUrl } } : entry),
+        } : request),
+        publish: async ({ content }) => published.push(content),
+        onError: (source, reason) => assert.fail(`${source}: ${reason}`),
+      });
+      try {
+        await feed.tick({ fetchedAt, repositories: repos.map((repo) => ({ repo, events: [] })) }, signal);
+        await feed.tick({ fetchedAt: new Date(now).toISOString(), repositories }, signal);
+        assert.equal(published.length, 0);
+        now += 60_000;
+        const atDeadline = { fetchedAt: new Date(now).toISOString(), repositories };
+        await feed.tick(atDeadline, signal);
+        await feed.tick(atDeadline, signal);
+        assert.equal(published.length, 1);
+        if (omittedCount === 0) {
+          assert.equal(published[0], modelText);
+        } else if (firstOverflowUrl) {
+          assert.match(published[0], /owner\/repo-0/);
+          assert.match(published[0], /owner\/repo-1/);
+          assert.doesNotMatch(published[0], /long-repo/);
+          assert.match(published[0], /及另外 1 个仓库/);
+          assert.ok(published[0].length <= 1900);
+        } else {
+          const [body, ...footer] = published[0].split("\n");
+          assert.deepEqual(footer, [
+            "", `另有 ${omittedCount} 条事件未逐条列出。`,
+            ...counts.slice(0, 10).map(({ repo, count, url }) => `- ${repo}：${count} 条，<${url}>`),
+            ...(counts.length > 10 ? [`及另外 ${counts.length - 10} 个仓库。`] : []),
+          ]);
+          assert.ok(published[0].length <= 1900);
+          if (modelText.length > 1900) {
+            assert.equal(published[0].length, 1900);
+            assert.match(body, /^字+…$/);
+          } else {
+            assert.equal(body, modelText);
+          }
+        }
+      } finally {
+        feed.close();
+      }
+    });
+    const store = new DatabaseSync(statePath, { readOnly: true });
+    try {
+      assert.equal(store.prepare("SELECT count(*) AS total FROM seen").get()?.total, size);
+      assert.equal(store.prepare("SELECT count(*) AS total FROM digest_windows").get()?.total, 0);
+      assert.equal(store.prepare("SELECT count(*) AS total FROM digest_events").get()?.total, 0);
+    } finally {
+      store.close();
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -366,11 +531,13 @@ test("channel subscriptions preserve legacy feed state and scope ask history to 
   const filtered = projectChannels({}, { [extra]: { repos: ["owner/extra", "owner/shared"], events: ["issues", "issues"] } });
   assert.equal(filtered.get(extra)?.askScope, subscriptions.get(extra)?.askScope);
   assert.deepEqual(filtered.get(extra)?.announcementTypes, ["IssuesEvent"]);
-  for (const events of [[], {}]) {
-    assert.deepEqual(projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).get(extra)?.announcementTypes, []);
-  }
-  for (const events of [["commits"], "push", null, { issues: true }]) {
-    assert.throws(() => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }), /events 允许数组或空对象/);
+  const paused = (events: unknown) => projectChannels({}, { [extra]: { repos: ["owner/shared"], events } }).get(extra);
+  assert.deepEqual(paused([])?.announcementTypes, []);
+  assert.equal(paused({})?.announcementIntervals?.size, 0);
+  assert.throws(() => paused(["commits"]), /events 必须是数组，支持/);
+  assert.throws(() => paused({ issues: true }), /events\.issues 必须是 60 到 2147483 之间的整数/);
+  for (const events of ["push", null]) {
+    assert.throws(() => paused(events), /events 必须是数组或对象/);
   }
   const narrowed = projectChannels({
     ...env,
