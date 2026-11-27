@@ -29,7 +29,7 @@ const parameters = {
 const descriptions = {
   get_issue: "读取指定 GitHub Issue 的状态和简介。如果编号实际指向 PR，请用 get_pull_request 核实合并状态。",
   get_pull_request: "读取指定 GitHub Pull Request 的状态、是否合并和简介。",
-  list_pull_request_files: `读取指定 GitHub Pull Request 变更文件的首屏，最多 ${filePageSize} 个文件。`,
+  list_pull_request_files: `读取指定 GitHub Pull Request 的变更文件清单和统计，限首屏 ${filePageSize} 个文件，省略补丁和完整 diff。`,
 };
 type ToolName = keyof typeof descriptions;
 
@@ -97,7 +97,7 @@ export function githubAskTools(scopes: ReadonlyMap<ConversationId, GitHubAskScop
       });
       if (files.some((file) => !file)) return;
       return {
-        url: `${base}/pull/${number}/files`, files, page: 1, pageSize: filePageSize,
+        url: `${base}/pull/${number}/files`, files, patchesIncluded: false, page: 1, pageSize: filePageSize,
         pagination: hasNext || payload.length > filePageSize ? "more" : payload.length === filePageSize ? "unknown" : "complete",
       };
     }

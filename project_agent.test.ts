@@ -94,8 +94,9 @@ test("GitHub ask tools expose only projected Issue, PR and first-page file data 
     }
   };
   await withAgent(":memory:", [(context) => {
-    const tools = context.messages.flatMap((message) => message.role === "system" ? (message.toolsAdded ?? []).map(({ name }) => name) : []);
-    assert.deepEqual(tools.sort(), ["get_issue", "get_pull_request", "list_pull_request_files"]);
+    const tools = context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
+    assert.deepEqual(tools.map(({ name }) => name).sort(), ["get_issue", "get_pull_request", "list_pull_request_files"]);
+    assert.match(tools.find(({ name }) => name === "list_pull_request_files")?.description ?? "", /省略补丁和完整 diff/);
     return fauxAssistantMessage([
       githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
       githubCall("get_pull_request", repo, 2, "pr"), githubCall("list_pull_request_files", repo, 2, "files"),
@@ -122,7 +123,7 @@ test("GitHub ask tools expose only projected Issue, PR and first-page file data 
       kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", author: "author", merged: false,
     });
     const { files, ...page } = JSON.parse(outputs.files.output);
-    assert.deepEqual(page, { url: `${web}/pull/2/files`, page: 1, pageSize: 10, pagination: "more" });
+    assert.deepEqual(page, { url: `${web}/pull/2/files`, patchesIncluded: false, page: 1, pageSize: 10, pagination: "more" });
     assert.equal(files.length, 10);
     assert.deepEqual(files[0], { path: "src/0.ts", status: "renamed", previousPath: "old.ts", additions: 2, deletions: 4, changes: 6 });
     assert.equal(files[9].path.length, 240);
