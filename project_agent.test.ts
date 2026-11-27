@@ -7,8 +7,8 @@ import test from "node:test";
 import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
+import { ConversationBusy, createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
@@ -27,18 +27,386 @@ const fetchedAt = "2026-01-01T00:00:00.000Z";
 
 type ProjectAgent = Awaited<ReturnType<typeof openProjectAgent>>;
 
-async function withAgent(statePath: string, responses: FauxResponseStep[], run: (agent: ProjectAgent) => Promise<void>) {
+async function withAgent(statePath: string, responses: FauxResponseStep[], run: (agent: ProjectAgent) => Promise<void>,
+  github?: Parameters<typeof openProjectAgent>[0]["github"],
+) {
   const models = createModels();
   const faux = fauxProvider({ models: Object.values(modelRefs).map(({ modelId }) => ({ id: modelId })) });
   models.setProvider(faux.provider);
   faux.setResponses(responses);
-  const agent = await openProjectAgent({ statePath, models, modelRefs, prompts: loadProjectPrompts() });
+  const agent = await openProjectAgent({ statePath, models, modelRefs, prompts: loadProjectPrompts(), github });
   try {
     await run(agent);
   } finally {
     await agent.close();
   }
 }
+
+function githubQuestion(sessionKey: string, repo: string, signal = AbortSignal.timeout(5_000)) {
+  return {
+    sessionKey, requestId: sessionKey, question: `Look up #1 in ${repo}`,
+    snapshot: { fetchedAt, repositories: [{ repo, events: [] }, { repo: "another/private", events: [] }] },
+    repos: [repo], replyHistory: [], signal,
+  };
+}
+
+function githubCall(name: string, repo: string, number: number, id: string) {
+  return fauxToolCall(name, { repo, number }, { id });
+}
+
+function toolResults(context: Parameters<FauxResponseFactory>[0]) {
+  return Object.fromEntries(context.messages.filter((message) => message.role === "toolResult").map((message) => [message.toolCallId, {
+    error: message.isError, output: message.content.map((part) => part.type === "text" ? part.text : "").join("\n"),
+  }]));
+}
+
+function fakeIssue(number: number) {
+  return { number, title: "Issue title", state: "open", user: { login: "author" } };
+}
+
+test("GitHub ask tools expose only projected Issue, PR and first-page file data with canonical links", async () => {
+  const repo = "owner/project";
+  const token = "fake-ask-token";
+  const api = `https://api.github.com/repos/${repo}`;
+  const web = `https://github.com/${repo}`;
+  const requests: string[] = [];
+  const fetcher: typeof fetch = async (target, options) => {
+    assert.equal(options?.method, "GET");
+    assert.equal(options.redirect, "error");
+    assert.ok(options.signal);
+    const headers = new Headers(options.headers);
+    assert.equal(headers.get("authorization"), `Bearer ${token}`);
+    assert.equal(headers.get("accept"), "application/vnd.github+json");
+    requests.push(String(target));
+    switch (target) {
+      case `${api}/issues/1`: return Response.json({
+        ...fakeIssue(1), body: `See https://example.invalid/untrusted and ${token}. ${"b".repeat(2000)}`,
+        html_url: "https://example.invalid/citation", ignored: "raw response field",
+      });
+      case `${api}/issues/2`: return Response.json({ ...fakeIssue(2), state: "closed", pull_request: { merged_at: "2026-01-01" } });
+      case `${api}/pulls/2`: return Response.json({ ...fakeIssue(2), state: "closed", merged: false, merged_at: "2026-01-01" });
+      case `${api}/pulls/2/files?per_page=10`: return Response.json(Array.from({ length: 10 }, (_, index) => ({
+        filename: index === 9 ? "長".repeat(350) : `src/${index}.ts`, status: "renamed",
+        previous_filename: "old.ts", additions: 2, deletions: 4, changes: 6,
+        patch: "raw patch", contents_url: "https://example.invalid/contents",
+      })), { headers: { link: '<https://example.invalid/page2>; rel="next"' } });
+      default: return assert.fail("unexpected external request");
+    }
+  };
+  await withAgent(":memory:", [(context) => {
+    const tools = context.messages.flatMap((message) => message.role === "system" ? (message.toolsAdded ?? []).map(({ name }) => name) : []);
+    assert.deepEqual(tools.sort(), ["get_issue", "get_pull_request", "list_pull_request_files"]);
+    return fauxAssistantMessage([
+      githubCall("get_issue", "OWNER/PROJECT", 1, "issue"), githubCall("get_issue", repo, 2, "issue-alias"),
+      githubCall("get_pull_request", repo, 2, "pr"), githubCall("list_pull_request_files", repo, 2, "files"),
+    ], { stopReason: "toolUse" });
+  }, (context) => {
+    const outputs = toolResults(context);
+    assert.deepEqual(Object.keys(outputs), ["issue", "issue-alias", "pr", "files"]);
+    for (const { error, output } of Object.values(outputs)) {
+      assert.equal(error, false, output);
+      assert.doesNotMatch(output, /example\.invalid|fake-ask-token|raw response field|raw patch/);
+      assert.ok(Buffer.byteLength(output) <= 24 * 1024);
+    }
+    const issue = JSON.parse(outputs.issue.output);
+    const { body, ...fields } = issue;
+    assert.deepEqual(fields, { kind: "issue", number: 1, url: `${web}/issues/1`, title: "Issue title", state: "open", author: "author" });
+    assert.match(body, /^See \[链接已省略\] and \[已隐藏\]/);
+    assert.equal(body.length, 1600);
+    assert.ok(body.endsWith("…"));
+    const alias = JSON.parse(outputs["issue-alias"].output);
+    assert.equal(alias.kind, "pull_request");
+    assert.equal(alias.url, `${web}/pull/2`);
+    assert.equal(Object.hasOwn(alias, "merged"), false);
+    assert.deepEqual(JSON.parse(outputs.pr.output), {
+      kind: "pull_request", number: 2, url: `${web}/pull/2`, title: "Issue title", state: "closed", author: "author", merged: false,
+    });
+    const { files, ...page } = JSON.parse(outputs.files.output);
+    assert.deepEqual(page, { url: `${web}/pull/2/files`, page: 1, pageSize: 10, pagination: "more" });
+    assert.equal(files.length, 10);
+    assert.deepEqual(files[0], { path: "src/0.ts", status: "renamed", previousPath: "old.ts", additions: 2, deletions: 4, changes: 6 });
+    assert.equal(files[9].path.length, 240);
+    assert.ok(files[9].path.endsWith("…"));
+    return fauxAssistantMessage("verified");
+  }], async (agent) => {
+    assert.equal(await agent.ask(githubQuestion("projection", repo)), "verified");
+  }, { token, fetcher });
+  assert.deepEqual(requests.sort(), ["issues/1", "issues/2", "pulls/2", "pulls/2/files?per_page=10"].map((path) => `${api}/${path}`));
+});
+
+test("GitHub ask tools refuse unsubscribed repositories and malformed parameters without any GET", async () => {
+  const repo = "owner/project";
+  const denied = githubCall("get_issue", "another/private", 1, "unsubscribed");
+  const inputs = [
+    ["https://example.invalid/path", 1], ["owner/..", 1], ["owner/%2e%2e", 1], ["owner/project?redirect=yes", 1],
+    [repo, 0], [repo, -1], [repo, 1.5], [repo, Number.MAX_SAFE_INTEGER + 1], [repo, "1"],
+  ] as const;
+  const calls = inputs.map(([repo, number], index) => fauxToolCall("get_issue", { repo, number }, { id: `invalid-${index}` }));
+  calls.push(fauxToolCall("get_issue", { repo, number: 1, url: "https://example.invalid" }, { id: "extra" }));
+  let gets = 0;
+  await withAgent(":memory:", [fauxAssistantMessage([denied, ...calls], { stopReason: "toolUse" }), (context) => {
+    const outputs = toolResults(context);
+    assert.equal(Object.keys(outputs).length, calls.length + 1);
+    assert.deepEqual(outputs.unsubscribed, { error: true, output: "当前频道未订阅该仓库。" });
+    for (const call of calls) {
+      assert.equal(outputs[call.id].error, true);
+      assert.doesNotMatch(outputs[call.id].output, /example\.invalid|redirect=yes/);
+    }
+    return fauxAssistantMessage("unauthorized");
+  }], async (agent) => {
+    assert.equal(await agent.ask(githubQuestion("invalid", repo)), "unauthorized");
+  }, { fetcher: async () => { gets++; return Response.json(fakeIssue(1)); } });
+  assert.equal(gets, 0);
+});
+
+test("GitHub ask tools bound parallel GETs and return safe errors for HTTP failures, redirects and large bodies", async () => {
+  const repo = "owner/project";
+  const payload = new TextEncoder().encode("x".repeat(300 * 1024));
+  const responseCanceled = Promise.withResolvers<void>();
+  let gets = 0;
+  const fetcher: typeof fetch = async (url, opts) => {
+    assert.equal(opts?.redirect, "error");
+    assert.equal(new Headers(opts.headers).has("authorization"), false);
+    const number = Number(String(url).split("/").at(-1));
+    gets++;
+    if (number <= 4) return new Response("raw GitHub error", {
+      status: [401, 403, 404, 302][number - 1], headers: { location: "https://example.invalid/redirect", ignored: "raw GitHub header" },
+    });
+    if (number === 5) throw new Error("raw GitHub transport error");
+    return new Response(new ReadableStream({
+      pull(controller) { controller.enqueue(payload); },
+      cancel() { responseCanceled.resolve(); },
+    }));
+  };
+  const calls = Array.from({ length: 8 }, (_, index) => githubCall("get_issue", repo, index + 1, `status-${index + 1}`));
+  await withAgent(":memory:", [fauxAssistantMessage(calls, { stopReason: "toolUse" }), (context) => {
+    const outputs = toolResults(context);
+    assert.equal(Object.keys(outputs).length, 8);
+    assert.match(outputs["status-1"].output, /凭证无效/);
+    assert.match(outputs["status-2"].output, /权限不足或达到请求限制/);
+    assert.match(outputs["status-3"].output, /可能不存在，或当前凭证没有访问权限/);
+    assert.match(outputs["status-4"].output, /暂时无法提供/);
+    assert.match(outputs["status-5"].output, /无法读取 GitHub 数据/);
+    assert.match(outputs["status-6"].output, /超过大小上限/);
+    for (const [id, { error, output }] of Object.entries(outputs)) {
+      assert.equal(error, true, id);
+      assert.doesNotMatch(output, /raw GitHub|example\.invalid/);
+      if (id === "status-7" || id === "status-8") assert.match(output, /查询次数上限/);
+    }
+    return fauxAssistantMessage("limited");
+  }], async (agent) => {
+    assert.equal(await agent.ask(githubQuestion("limits", repo)), "limited");
+    await responseCanceled.promise;
+  }, { fetcher });
+  assert.equal(gets, 6);
+});
+
+test("GitHub ask authorization stays with the original request across channels, busy admission and canceled replay", async () => {
+  const firstRepo = "owner/first";
+  const secondRepo = "owner/second";
+  const firstStarted = Promise.withResolvers<AbortSignal>();
+  const secondStarted = Promise.withResolvers<AbortSignal>();
+  const finishFirst = Promise.withResolvers<void>();
+  const finishSecond = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const fetcher: typeof fetch = async (target, options) => {
+    const url = String(target);
+    calls.push(url);
+    assert.ok(options?.signal);
+    if (url.endsWith(`${firstRepo}/issues/1`)) {
+      firstStarted.resolve(options.signal);
+      await finishFirst.promise;
+    } else if (url.endsWith(`${secondRepo}/issues/1`)) {
+      secondStarted.resolve(options.signal);
+      await finishSecond.promise;
+    }
+    return Response.json(fakeIssue(Number(url.split("/").at(-1))));
+  };
+  const askBoth = (allowed: string, denied: string) => fauxAssistantMessage([
+    githubCall("get_issue", allowed, 1, "allowed"), githubCall("get_issue", denied, 1, "denied"),
+  ], { stopReason: "toolUse" });
+  function checkBoth(context: Parameters<FauxResponseFactory>[0], allowed: string) {
+    const { allowed: result, denied } = toolResults(context);
+    assert.equal(result.error, false);
+    assert.equal(JSON.parse(result.output).url, `https://github.com/${allowed}/issues/1`);
+    assert.deepEqual(denied, { error: true, output: "当前频道未订阅该仓库。" });
+  }
+  await withAgent(":memory:", [askBoth(firstRepo, secondRepo), askBoth(secondRepo, firstRepo), (context) => {
+    checkBoth(context, secondRepo);
+    return fauxAssistantMessage("second channel");
+  }, (context) => {
+    checkBoth(context, firstRepo);
+    return fauxAssistantMessage(githubCall("get_issue", firstRepo, 2, "after-replay"), { stopReason: "toolUse" });
+  }, (context) => {
+    assert.equal(toolResults(context)["after-replay"].error, false);
+    return fauxAssistantMessage("first channel");
+  }], async (agent) => {
+    const original = githubQuestion("first-channel", firstRepo);
+    const first = agent.ask(original);
+    const firstSignal = await Promise.race([firstStarted.promise, first]);
+    assert.ok(firstSignal instanceof AbortSignal);
+    const second = agent.ask(githubQuestion("second-channel", secondRepo));
+    try {
+      assert.ok(await Promise.race([secondStarted.promise, second]) instanceof AbortSignal);
+      const controller = new AbortController();
+      const replay = agent.ask({ ...original, repos: [secondRepo], signal: controller.signal, onCancellation: () => assert.fail("replay canceled original") });
+      const canceledReplay = assert.rejects(replay, { name: "AbortError" });
+      await assert.rejects(agent.ask({ ...original, requestId: "busy", repos: [secondRepo] }), ConversationBusy);
+      controller.abort();
+      await canceledReplay;
+      assert.equal(firstSignal.aborted, false);
+      finishSecond.resolve();
+      assert.equal(await second, "second channel");
+      finishFirst.resolve();
+      assert.equal(await first, "first channel");
+    } finally {
+      finishFirst.resolve();
+      finishSecond.resolve();
+      await Promise.allSettled([first, second]);
+    }
+  }, { fetcher });
+  assert.deepEqual(calls, [
+    `https://api.github.com/repos/${firstRepo}/issues/1`, `https://api.github.com/repos/${secondRepo}/issues/1`,
+    `https://api.github.com/repos/${firstRepo}/issues/2`,
+  ]);
+});
+
+test("an expired GitHub authorization cannot be renewed by a replay or cancel a later submission", async () => {
+  const repo = "owner/project";
+  const modelStarted = Promise.withResolvers<void>();
+  const oldModel = Promise.withResolvers<void>();
+  const newFetch = Promise.withResolvers<AbortSignal>();
+  const finishNew = Promise.withResolvers<void>();
+  const revoked = Promise.withResolvers<() => Promise<void>>();
+  const timeout = new AbortController();
+  const calls: string[] = [];
+  await withAgent(":memory:", [async () => {
+    modelStarted.resolve();
+    await oldModel.promise;
+    return fauxAssistantMessage(githubCall("get_issue", repo, 1, "expired"), { stopReason: "toolUse" });
+  }, (context) => {
+    assert.deepEqual(toolResults(context).expired, { error: true, output: "这次问答的 GitHub 查询授权已失效。" });
+    return fauxAssistantMessage("expired scope");
+  }, fauxAssistantMessage(githubCall("get_issue", repo, 2, "new"), { stopReason: "toolUse" }), (context) => {
+    assert.equal(toolResults(context).new.error, false);
+    return fauxAssistantMessage("new scope");
+  }], async (agent) => {
+    const request = githubQuestion("same-conversation", repo, timeout.signal);
+    const old = agent.ask({ ...request, onCancellation: revoked.resolve });
+    const canceled = assert.rejects(old, { name: "TimeoutError" });
+    let fresh: Promise<string | null> | undefined;
+    try {
+      await Promise.race([modelStarted.promise, canceled]);
+      timeout.abort(new DOMException("question deadline", "TimeoutError"));
+      await canceled;
+      const stopOld = await revoked.promise;
+      const active = { ...request, signal: AbortSignal.timeout(5_000) };
+      const replay = agent.ask(active);
+      oldModel.resolve();
+      assert.equal(await replay, "expired scope");
+      fresh = agent.ask({ ...active, requestId: "new-submission" });
+      const fetchSignal = await Promise.race([newFetch.promise, fresh]);
+      assert.ok(fetchSignal instanceof AbortSignal);
+      await stopOld();
+      assert.equal(fetchSignal.aborted, false);
+      finishNew.resolve();
+      assert.equal(await fresh, "new scope");
+    } finally {
+      oldModel.resolve();
+      finishNew.resolve();
+      await Promise.allSettled([old, fresh]);
+    }
+  }, { fetcher: async (url, options) => {
+    calls.push(String(url));
+    assert.ok(options?.signal);
+    newFetch.resolve(options.signal);
+    await finishNew.promise;
+    return Response.json(fakeIssue(2));
+  } });
+  assert.deepEqual(calls, [`https://api.github.com/repos/${repo}/issues/2`]);
+});
+
+for (const timeout of [false, true]) test(`GitHub ask cancels a stalled response body on ${timeout ? "tool timeout" : "question cancellation"}`, async ({ mock }) => {
+  const repo = "owner/project";
+  const request = new AbortController();
+  const tool = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  if (timeout) mock.method(AbortSignal, "timeout", (ms: number) => ms === 8_000 ? tool.signal : nativeTimeout(ms));
+  const bodyReading = Promise.withResolvers<void>();
+  const bodyCanceled = Promise.withResolvers<void>();
+  let getSignal: AbortSignal | null | undefined;
+  const responses: FauxResponseStep[] = [fauxAssistantMessage(githubCall("get_issue", repo, 1, "timeout"), { stopReason: "toolUse" })];
+  if (timeout) responses.push((context) => {
+    assert.deepEqual(toolResults(context).timeout, { error: true, output: "GitHub 查询超时。" });
+    return fauxAssistantMessage("timed out safely");
+  });
+  await withAgent(":memory:", responses, async (agent) => {
+    const result = agent.ask(githubQuestion("stalled-body", repo, request.signal));
+    try {
+      await Promise.race([bodyReading.promise, result]);
+      assert.equal(getSignal?.aborted, false);
+      if (timeout) {
+        tool.abort(new DOMException("tool deadline", "TimeoutError"));
+        assert.equal(await result, "timed out safely");
+        assert.equal(request.signal.aborted, false);
+      } else {
+        request.abort();
+        await assert.rejects(result, { name: "AbortError" });
+      }
+      assert.equal(getSignal?.aborted, true);
+      await bodyCanceled.promise;
+    } finally {
+      request.abort();
+      await Promise.allSettled([result]);
+    }
+  }, { fetcher: async (_url, options) => {
+    getSignal = options?.signal;
+    return new Response(new ReadableStream({
+      pull() { bodyReading.resolve(); },
+      cancel() { bodyCanceled.resolve(); },
+    }, { highWaterMark: 0 }));
+  } });
+});
+
+test("GitHub tool execution interrupted by closing cannot replay or make new GETs after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-ask-tools-"));
+  const statePath = join(directory, "agent.sqlite3");
+  const repo = "owner/project";
+  const request = githubQuestion("interrupted", repo);
+  const bodyReading = Promise.withResolvers<void>();
+  const bodyCanceled = Promise.withResolvers<void>();
+  let beforeRestart = 0;
+  let afterRestart = 0;
+  try {
+    await withAgent(statePath, [fauxAssistantMessage(githubCall("get_issue", repo, 1, "interrupted"), { stopReason: "toolUse" })], async (agent) => {
+      const result = agent.ask(request);
+      const rejected = assert.rejects(result);
+      await Promise.race([bodyReading.promise, result]);
+      await agent.close();
+      await bodyCanceled.promise;
+      await rejected;
+    }, { fetcher: async () => {
+      beforeRestart++;
+      return new Response(new ReadableStream({
+        pull() { bodyReading.resolve(); },
+        cancel() { bodyCanceled.resolve(); },
+      }, { highWaterMark: 0 }));
+    } });
+    await withAgent(statePath, [(context) => {
+      assert.equal(toolResults(context).interrupted.error, true);
+      return fauxAssistantMessage(githubCall("get_issue", repo, 1, "recovered-call"), { stopReason: "toolUse" });
+    }, (context) => {
+      assert.deepEqual(toolResults(context)["recovered-call"], { error: true, output: "这次问答的 GitHub 查询授权已失效。" });
+      return fauxAssistantMessage("recovered without GitHub");
+    }], async (agent) => {
+      assert.equal(await agent.ask(request), "recovered without GitHub");
+    }, { fetcher: async () => { afterRestart++; return Response.json(fakeIssue(1)); } });
+    assert.equal(beforeRestart, 1);
+    assert.equal(afterRestart, 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("message requests deduplicate across restart and keep messages and users separate", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-ask-"));
@@ -47,6 +415,7 @@ test("message requests deduplicate across restart and keep messages and users se
     sessionKey: "guild:channel:user:scope:message-1",
     requestId: "message-1",
     question: "What's new?",
+    repos: ["owner/project"],
     snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
     replyHistory: [],
     signal: AbortSignal.timeout(10_000),
@@ -104,6 +473,7 @@ test("stores independent keyed sessions and replaces a missing legacy conversati
     await withAgent(statePath, [fauxAssistantMessage("Recovered"), fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
       const request = {
         question: "What changed?",
+        repos: ["owner/project"],
         snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
         replyHistory: [],
         signal: AbortSignal.timeout(10_000),
@@ -206,6 +576,7 @@ test("the shared agent announces only new events and retries a saved Discord sen
           sessionKey: "guild:channel:user:scope:message-2",
           requestId: "message-2",
           question: "What changed?",
+          repos: [repo],
           snapshot,
           replyHistory: [{ authorType: "user", authorId: "user", messageId: "message-1", content: "Earlier question" }],
           signal,
@@ -419,6 +790,7 @@ for (const revision of ["118d2cb", "09a367b"]) test(`migration from ${revision} 
 function expectFreshSummary(purpose: "announce" | "digest", id: string, content: string): FauxResponseFactory {
   return (context, _options, _state, model) => {
     assert.equal(model.id, modelRefs[purpose].modelId);
+    assert.deepEqual(context.messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []), []);
     assert.equal(context.messages.filter(({ role }) => role === "assistant").length, 0);
     const inputs = context.messages.filter(({ role }) => role === "user");
     assert.equal(inputs.length, 1);

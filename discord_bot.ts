@@ -42,7 +42,7 @@ async function main() {
   const { models, modelRefs } = await configureBotModels(env);
   console.log(`模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}`);
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
-  const agent = await openProjectAgent({ models, modelRefs, prompts, statePath });
+  const agent = await openProjectAgent({ models, modelRefs, prompts, statePath, github: { token: githubToken } });
   console.log(`Pi Durable SQLite 路径为 ${statePath}`);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],

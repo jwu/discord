@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type MockTracker } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { untilAborted, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
@@ -127,8 +127,49 @@ test("uses a thread's parent subscription and keeps the thread conversation and 
     "guild:channel:user:scope:parent-question", "guild:thread:user:scope:thread-question",
   ]);
   assert.deepEqual(activity.map(({ repos }) => repos), [["owner/repo"], ["owner/repo"]]);
+  assert.deepEqual(questions.map(({ repos }) => repos), [["owner/repo"], ["owner/repo"]]);
   assert.deepEqual(typings, ["channel", "thread"]);
   assert.deepEqual(replies.map(({ target }) => target), ["parent-question", "thread-question"]);
+});
+
+test("GitHub tools in a thread use its parent subscription even when the question and snapshot name another repo", async () => {
+  const models = createModels();
+  const faux = fauxProvider();
+  models.setProvider(faux.provider);
+  const model = { provider: faux.provider.id, modelId: faux.getModel().id };
+  const repo = "owner/repo";
+  const foreign = "other/private";
+  faux.setResponses([fauxAssistantMessage([
+    fauxToolCall("get_issue", { repo: foreign, number: 1 }, { id: "foreign" }),
+    fauxToolCall("get_issue", { repo, number: 2 }, { id: "parent" }),
+  ], { stopReason: "toolUse" }), (context) => {
+    const results = context.messages.filter((message) => message.role === "toolResult");
+    assert.deepEqual(results.map(({ toolCallId, isError }) => [toolCallId, isError]), [["foreign", true], ["parent", false]]);
+    return fauxAssistantMessage("Parent issue");
+  }]);
+  const gets: string[] = [];
+  const agent = await openProjectAgent({
+    models, modelRefs: { ask: model, announce: model, digest: model }, statePath: ":memory:", prompts: loadProjectPrompts(),
+    github: { fetcher: async (url) => {
+      gets.push(String(url));
+      return Response.json({ number: 2, state: "open", title: "Parent issue" });
+    } },
+  });
+  try {
+    const { receive, replies } = harness({
+      subscriptions: new Map([
+        ["channel", { repos: [repo], askScope: "parent-scope" }],
+        ["different", { repos: [foreign], askScope: "different-scope" }],
+      ]),
+      fetchActivity: async () => ({ fetchedAt: "now", repositories: [{ repo: foreign, events: [] }] }),
+      ask: agent.ask,
+    });
+    await receive({ id: "thread-question", channelId: "thread", content: `<@${botId}> Look up ${foreign} #1 and ${repo} #2` }, "channel");
+    assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/issues/2`]);
+    assert.deepEqual(replies.map(({ target, options }) => [target, options.content]), [["thread-question", "Parent issue"]]);
+  } finally {
+    await agent.close();
+  }
 });
 
 test("an empty question replies with usage without GitHub, model, or typing calls", async () => {

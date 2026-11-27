@@ -113,7 +113,7 @@ export function createMentionHandler(
           deadline.throwIfAborted();
           const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
           answer = await ask({
-            sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline,
+            sessionKey, requestId: message.id, question, snapshot, replyHistory, repos: subscription.repos, signal: deadline,
             onCancellation: (stop) => {
               const confirmed = confirmCancellation(stop, shutdown, onError).finally(release);
               const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);

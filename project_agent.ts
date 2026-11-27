@@ -1,8 +1,9 @@
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, type Conversation, type ConversationId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { BotModelRefs } from "./bot_models.ts";
+import { githubAskTools, type GitHubAskScope } from "./github_ask_tools.ts";
 import { projectInstructions, type ProjectPrompts, type ProjectPurpose } from "./project_prompts.ts";
 
 export type ProjectEvent = {
@@ -30,7 +31,10 @@ export type ProjectSnapshot = {
   repositories: RepositoryActivity[];
 };
 
-type AgentOptions = { statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts };
+type AgentOptions = {
+  statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts;
+  github?: Parameters<typeof githubAskTools>[2];
+};
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
 type BatchRequest = AgentRequest & BatchAttempt;
@@ -60,6 +64,7 @@ type AskRequest = AgentRequest & {
   question: string;
   snapshot: ProjectSnapshot;
   replyHistory: ReplyHistoryEntry[];
+  repos: readonly string[];
   // Lets the caller report the deadline before the conversation confirms it is idle.
   onCancellation?(stop: () => Promise<void>): void;
 };
@@ -153,20 +158,43 @@ const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>
   checkpointWhen: () => true,
 });
 
-export async function openProjectAgent({ statePath, models, modelRefs, prompts }: AgentOptions) {
+export async function openProjectAgent({ statePath, models, modelRefs, prompts, github }: AgentOptions) {
+  const host = new AbortController();
+  const scopes = new Map<ConversationId, GitHubAskScope>();
+  const { extension, tools } = githubAskTools(scopes, host.signal, github);
+  const registry = createRegistry();
+  registry.install(extension);
   const storage = await openNodeSqliteStorage(statePath);
-  const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  const harness = await Harness.open(storage, { models, registry, settings: { extensions: [] } }, BACKGROUND_CONTEXT);
   const root = await harness.root(BACKGROUND_CONTEXT);
   const legacyConversations = await harness.snapshot(LegacyConversations, root.id, BACKGROUND_CONTEXT);
   harness.resume();
 
-  async function run({ sessionKey, requestId, input, signal, purpose }: AgentRequest & {
+  async function stopAsk(conversationId: ConversationId, submissionId: SubmissionId) {
+    const context = BACKGROUND_CONTEXT;
+    const submission = await harness.submission(submissionId, context);
+    if (await submission?.abort(context) !== "already_placed") return;
+    for (;;) {
+      const live = await harness.snapshot(LiveDoc, conversationId, context);
+      if (!live?.run?.inputs.includes(submissionId)) return;
+      const { taskId } = live.run;
+      // Abort only this generation, even if a later request has started by the time the abort runs.
+      await harness.abortTask(taskId, context);
+      await harness.waitForTask(taskId, context);
+    }
+  }
+
+  async function run({ sessionKey, requestId, input, signal, purpose, ask }: AgentRequest & {
     sessionKey: string;
     input: AskInput | AnnouncementInput | DigestInput;
     purpose: ProjectPurpose;
-  }, onAbort?: (conversation: Conversation) => Promise<void>) {
+    ask?: Pick<AskRequest, "repos" | "onCancellation">;
+  }) {
     const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-    const configuration = { model: modelRefs[purpose], instructions: projectInstructions(prompts, purpose), tools: [] };
+    const configuration = {
+      model: modelRefs[purpose], instructions: projectInstructions(prompts, purpose),
+      extensions: ask ? [extension] : [], tools: ask ? tools : [],
+    };
     const id = await root.commit(async (tx) => {
       const session = await tx.doc(SessionConversation, sessionKey, null);
       if (session.id) return session.id;
@@ -186,20 +214,43 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
     }, context);
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("找不到对应的 Pi Durable 会话");
+    const draft: SubmissionDraft = { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(input) };
+    const lifetime = new AbortController();
+    let scope: GitHubAskScope | undefined;
     try {
-      if (purpose === "ask") await conversation.configure(configuration, context);
-      const submission = await conversation.submit({
-        type: "input",
-        requestId,
-        whenBusy: "reject",
-        content: JSON.stringify(input),
-      }, context);
+      let submission;
+      if (ask) {
+        const repos = new Set(ask.repos.map((repo) => repo.toLowerCase()));
+        const submissionId = await conversation.commit(async (tx) => {
+          const existing = await tx.submissionByRequest(id, requestId);
+          if (existing) return existing.id;
+          const submissionId = await conversation.admit(tx, draft);
+          await configure(tx, id, configuration);
+          signal.throwIfAborted();
+          // The run can start on publication, before commit() returns to this caller.
+          scope = { submissionId, repos, signal: AbortSignal.any([signal, lifetime.signal]), gets: 0 };
+          scopes.set(id, scope);
+          return submissionId;
+        }, context);
+        submission = await harness.submission(submissionId, context);
+        if (!submission) throw new Error("找不到对应的 Pi Durable 提交");
+      } else {
+        submission = await conversation.submit(draft, context);
+      }
       const result = await submission.wait(context);
       signal.throwIfAborted();
       return await conversation.commit((tx) => summaryText(tx, result), context);
     } catch (error) {
-      if (signal.aborted) await onAbort?.(conversation);
+      if (signal.aborted && scope) {
+        const { submissionId } = scope;
+        const stop = () => stopAsk(id, submissionId);
+        if (ask?.onCancellation) ask.onCancellation(stop);
+        else await stop();
+      }
       throw error;
+    } finally {
+      lifetime.abort();
+      if (scope && scopes.get(id) === scope) scopes.delete(id);
     }
   }
 
@@ -212,14 +263,11 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
   }
 
   return {
-    ask: ({ question, snapshot, replyHistory, onCancellation, ...request }: AskRequest) => run({
+    ask: ({ question, snapshot, replyHistory, repos, onCancellation, ...request }: AskRequest) => run({
       ...request,
       input: { question, githubSnapshot: snapshot, replyHistory },
       purpose: "ask",
-    }, async (conversation) => {
-      const stop = () => conversation.abort(BACKGROUND_CONTEXT);
-      if (onCancellation) onCancellation(stop);
-      else await stop();
+      ask: { repos, onCancellation },
     }),
     summarize: ({ repo, events, batchId, attempt, ...request }: SummarizeRequest) => run({
       ...request,
@@ -257,7 +305,10 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
       await conversation?.abort(context);
       signal.throwIfAborted();
     },
-    close: () => harness.close(BACKGROUND_CONTEXT),
+    close: () => {
+      host.abort();
+      return harness.close(BACKGROUND_CONTEXT);
+    },
   };
 }
 
