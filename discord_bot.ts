@@ -53,12 +53,12 @@ async function main() {
   const shutdown = new AbortController();
   let pollTask: Promise<void> | undefined;
 
-  function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includePullRequestBody = false) {
+  function fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number, includeAnnouncementDetails = false) {
     return fetchProjectActivity(repos, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       token: githubToken,
       limit,
-      includePullRequestBody,
+      includeAnnouncementDetails,
     });
   }
 

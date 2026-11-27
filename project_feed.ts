@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import { summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
+import { isReleaseAnnouncement, summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
   type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
@@ -62,7 +62,7 @@ function shouldAnnounce(event: ProjectEvent) {
     case "IssuesEvent":
       return event.action !== undefined && ["opened", "reopened", "closed"].includes(event.action);
     case "ReleaseEvent":
-      return event.action !== undefined && ["published", "released", "prereleased"].includes(event.action);
+      return isReleaseAnnouncement(event.action);
     case "IssueCommentEvent":
     case "PullRequestReviewCommentEvent":
     case "CommitCommentEvent":
@@ -386,13 +386,13 @@ function createProjectFeed(db: DatabaseSync, {
   }
 
   // A recovered attempt may contain events from a subscription that has since changed.
-  function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupPullRequests = false) {
+  function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupDetails = false) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
-    return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupPullRequests });
+    return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupDetails });
   }
 
-  function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupPullRequests = false) {
-    return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupPullRequests });
+  function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupDetails = false) {
+    return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupDetails });
   }
 
   function currentAnnouncementEvents(row: PendingAnnouncement, events: ProjectEvent[], oldestEventAt: number, recovered = false) {

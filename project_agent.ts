@@ -21,6 +21,9 @@ export type ProjectEvent = {
   pullRequestBody?: string;
   merged?: boolean;
   tag?: string;
+  releaseBody?: string;
+  releaseId?: number;
+  releasePrerelease?: boolean;
   commentBody?: string;
   commentTarget?: "issue" | "pull_request" | "commit";
   filePath?: string;
@@ -39,7 +42,7 @@ type AgentOptions = {
 };
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
-type BatchRequest = AgentRequest & BatchAttempt & { lookupPullRequests?: boolean };
+type BatchRequest = AgentRequest & BatchAttempt & { lookupDetails?: boolean };
 type AnnouncementGeneration = BatchAttempt & { kind: "announce" };
 type DigestGeneration = BatchAttempt & { kind: "digest"; channelId: string };
 export type SummaryGeneration = AnnouncementGeneration | DigestGeneration;
@@ -86,56 +89,120 @@ type FetchOptions = {
   signal?: AbortSignal;
   token?: string;
   limit?: number;
-  includePullRequestBody?: boolean;
+  includeAnnouncementDetails?: boolean;
   fetcher?: typeof fetch;
 };
 
-const pullRequestLookupLimit = 4;
-const pullRequestLookupMs = 2_000;
+const detailLookupLimit = 4;
+const detailLookupMs = 2_000;
 const discordMessageLimit = 1900;
 const digestDetailLimit = 50;
 const digestFooterRepoLimit = 10;
 const digestFooterLimit = 1000;
 
 type PullRequestDetails = Pick<ProjectEvent, "title" | "pullRequestBody">;
+type PullRequestLookup = PullRequestDetails & { kind: "pull"; repository: string; number: number };
+type ReleaseLookup = { kind: "release"; repository: string; id: number; targets: { event: ProjectEvent; prerelease?: boolean }[] };
+
+function detailPrefix(value: string, limit: number) {
+  const input = value.slice(0, limit);
+  if (value.length <= limit) return input;
+  // Keep complete words or sentences before redacting credentials and URLs.
+  const boundary = input.search(/(?:\s|(?<=[。！？]))[^\s。！？]*$/);
+  return input.slice(0, Math.max(0, boundary));
+}
 
 function pullRequestText(value: unknown, field: "title" | "body", token?: string) {
   if (typeof value !== "string") return;
   const limit = field === "title" ? 240 : 1_000;
-  const inputLimit = limit * 2;
-  let input = value.slice(0, inputLimit);
-  if (value.length > inputLimit) {
-    // Keep complete words or sentences before redacting credentials and URLs.
-    const boundary = input.search(/(?:\s|(?<=[。！？]))[^\s。！？]*$/);
-    input = input.slice(0, Math.max(0, boundary));
-  }
+  let input = detailPrefix(value, limit * 2);
   if (field === "body") input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
   const text = githubText(input.trim(), limit, token);
   if (text?.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim()) return text;
 }
 
-function pullRequestRepository(value: unknown) {
+const releasePlaceholder = /^(?:tbd|todo|n\/?a|none|no changes|no release notes(?: provided)?|release notes|what['’]s changed|full changelog|无|暂无(?:说明|更新|变更)?|待补充|更新说明|发布说明|完整更新日志)$/i;
+
+function hasReleaseText(line: string) {
+  const plain = line.replace(/\[(?:链接已省略|已隐藏| |x)\]/gi, "").replace(/^[\s#>*_+`(-]+|[\s:：.!。…*_`)-]+$/g, "");
+  return /[\p{L}\p{N}]/u.test(plain) && !releasePlaceholder.test(plain);
+}
+
+function releaseText(value: unknown, field: "title" | "body", token?: string) {
+  if (typeof value !== "string") return;
+  const limit = field === "title" ? 240 : 1_000;
+  let input = detailPrefix(value, limit * 2);
+  // Redact the configured credential before removing markup that could contain part of it.
+  if (token) input = input.replaceAll(token, "[已隐藏]");
+  input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+    .replace(/\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)?/g, "]")
+    .replace(/^[\t ]*\[[^\]\r\n]+\]:[^\r\n]*/gm, "");
+  // Allow redaction markers to expand the bounded input before truncating the cleaned output.
+  const redacted = githubText(input, limit * 2 * "[链接已省略]".length);
+  if (!redacted) return;
+  const cleaned = redacted
+    .replace(/\b(?:gh[pousr]_[a-z\d]+|github_pat_[a-z\d_]+)\b/gi, "[已隐藏]")
+    .replace(/\b(?:https?|ftp):[^\s<>"'`]+/gi, "[链接已省略]")
+    .split(/\r?\n/).filter(hasReleaseText).join("\n").trim();
+  const text = detailPrefix(cleaned, limit).trim().toWellFormed();
+  if (text.split(/\r?\n/).some(hasReleaseText)) return text;
+}
+
+function githubRepository(value: unknown) {
   const repo = readString(value);
   if (repo && repo === repo.trim() && /^[a-z\d-]+\/[a-z\d_.-]+$/i.test(repo) && !/\/\.{1,2}$/.test(repo)) return repo.toLowerCase();
 }
 
-async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, lookup: boolean,
+export function isReleaseAnnouncement(action?: string) {
+  return action === "published" || action === "released" || action === "prereleased";
+}
+
+function matchesPublishedRelease(item: Record<string, unknown>, { id, repository }: ReleaseLookup) {
+  const prefix = "https://api.github.com/repos/";
+  const suffix = `/releases/${id}`;
+  const url = readString(item.url);
+  const publishedAt = readString(item.published_at);
+  return item.id === id && item.draft === false && typeof item.prerelease === "boolean"
+    && publishedAt && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(publishedAt)
+    && Number.isFinite(Date.parse(publishedAt)) && new Date(publishedAt).toISOString().slice(0, 19) === publishedAt.slice(0, 19)
+    && url?.startsWith(prefix) && url.endsWith(suffix) && githubRepository(url.slice(prefix.length, -suffix.length)) === repository;
+}
+
+async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal, lookup: boolean,
   { token, fetcher = fetch }: GitHubRestOptions = {}) {
   signal.throwIfAborted();
-  const pulls = new Map<string, PullRequestDetails & { repository: string; number: number }>();
+  const lookups = new Map<string, PullRequestLookup | ReleaseLookup>();
   const projected = events.map(({ repo, event }) => {
+    if (event.type === "ReleaseEvent") {
+      const { releaseId, releasePrerelease, releaseBody, ...original } = event;
+      if (!isReleaseAnnouncement(event.action)) return { repo, event: original };
+      const release = { ...original, title: releaseText(original.title, "title", token), releaseBody: releaseText(releaseBody, "body", token) };
+      const repository = githubRepository(repo);
+      const id = positiveNumber(releaseId);
+      const tag = readString(event.tag);
+      if (lookup && !release.releaseBody && repository && id !== undefined && tag && tag === tag.trim()) {
+        const path = `${repository}/releases/${id}`;
+        let details = lookups.get(path);
+        if (details?.kind !== "release") {
+          details = { kind: "release", repository, id, targets: [] };
+          lookups.set(path, details);
+        }
+        details.targets.push({ event: release, prerelease: releasePrerelease });
+      }
+      return { repo, event: release };
+    }
     if (event.type !== "PullRequestEvent") return { repo, event };
     const title = pullRequestText(event.title, "title", token);
     const body = pullRequestText(event.pullRequestBody, "body", token);
-    const repository = pullRequestRepository(repo);
-    const number = event.number;
-    let details: PullRequestDetails | undefined;
-    if (repository && typeof number === "number" && Number.isSafeInteger(number) && number > 0) {
+    const repository = githubRepository(repo);
+    const number = positiveNumber(event.number);
+    let details: PullRequestLookup | undefined;
+    if (repository && number !== undefined) {
       const path = `${repository}/pulls/${number}`;
-      let pull = pulls.get(path);
-      if (!pull) {
-        pull = { repository, number };
-        pulls.set(path, pull);
+      let pull = lookups.get(path);
+      if (pull?.kind !== "pull") {
+        pull = { kind: "pull", repository, number };
+        lookups.set(path, pull);
       }
       pull.title ??= title;
       pull.pullRequestBody ??= body;
@@ -144,13 +211,14 @@ async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, l
     return { repo, event: { ...event, title, pullRequestBody: body }, details };
   });
 
-  const missing = lookup ? [...pulls].filter(([, { title, pullRequestBody }]) => !title || !pullRequestBody) : [];
+  const missing = lookup ? [...lookups].filter(([, details]) =>
+    details.kind === "release" || !details.title || !details.pullRequestBody) : [];
   if (missing.length) {
-    const deadline = performance.now() + pullRequestLookupMs;
-    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(pullRequestLookupMs)]);
+    const deadline = performance.now() + detailLookupMs;
+    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(detailLookupMs)]);
     const context = withAbortSignal(lookupSignal, BACKGROUND_CONTEXT);
     const headers = githubHeaders(token);
-    for (const [path, details] of missing.slice(0, pullRequestLookupLimit)) {
+    for (const [path, details] of missing.slice(0, detailLookupLimit)) {
       if (lookupSignal.aborted || performance.now() >= deadline) break;
       try {
         const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${path}`, headers, context);
@@ -161,14 +229,25 @@ async function preparePullRequests(events: DigestEvent[], signal: AbortSignal, l
           continue;
         }
         const item = record(await readGitHubJson(response.body, context, deadline));
-        const baseRepo = record(record(item?.base)?.repo);
-        if (lookupSignal.aborted || performance.now() >= deadline || item?.number !== details.number
-          || pullRequestRepository(baseRepo?.full_name) !== details.repository) continue;
-        const title = details.title ?? pullRequestText(item.title, "title", token);
-        const body = details.pullRequestBody ?? pullRequestText(item.body, "body", token);
-        if (lookupSignal.aborted || performance.now() >= deadline) break;
-        details.title = title;
-        details.pullRequestBody = body;
+        if (!item || lookupSignal.aborted || performance.now() >= deadline) continue;
+        if (details.kind === "release") {
+          if (!matchesPublishedRelease(item, details)) continue;
+          const body = releaseText(item.body, "body", token);
+          if (lookupSignal.aborted || performance.now() >= deadline) break;
+          for (const { event, prerelease } of details.targets) {
+            if (event.tag !== item.tag_name || (prerelease !== undefined && prerelease !== item.prerelease)
+              || (event.action === "released" && item.prerelease) || (event.action === "prereleased" && !item.prerelease)) continue;
+            event.releaseBody = body;
+          }
+        } else {
+          const baseRepo = record(record(item.base)?.repo);
+          if (item.number !== details.number || githubRepository(baseRepo?.full_name) !== details.repository) continue;
+          const title = details.title ?? pullRequestText(item.title, "title", token);
+          const body = details.pullRequestBody ?? pullRequestText(item.body, "body", token);
+          if (lookupSignal.aborted || performance.now() >= deadline) break;
+          details.title = title;
+          details.pullRequestBody = body;
+        }
       } catch {
         // Unavailable details leave the event usable as-is.
       }
@@ -389,24 +468,24 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         ask: { repos: repository ? request.repos : undefined, onCancellation },
       });
     },
-    summarize: ({ repo, events, batchId, attempt, lookupPullRequests = false, ...request }: SummarizeRequest) => run({
+    summarize: ({ repo, events, batchId, attempt, lookupDetails = false, ...request }: SummarizeRequest) => run({
       ...request,
       sessionKey: generationSessionKey({ kind: "announce", batchId, attempt }),
       input: async () => {
         const signal = AbortSignal.any([request.signal, host.signal]);
-        const entries = await preparePullRequests(events.map((event) => ({ repo, event })), signal, lookupPullRequests, github);
+        const entries = await prepareSummaryDetails(events.map((event) => ({ repo, event })), signal, lookupDetails, github);
         return { repository: repo, newEvents: entries.map(({ event }) => event) };
       },
       purpose: "announce",
     }),
-    summarizeDigest: async ({ channelId, batchId, attempt, eventType, events, lookupPullRequests = false, ...request }: SummarizeDigestRequest) => {
+    summarizeDigest: async ({ channelId, batchId, attempt, eventType, events, lookupDetails = false, ...request }: SummarizeDigestRequest) => {
       const input = digestInput(eventType, events);
       const content = await run({
         ...request,
         sessionKey: generationSessionKey({ kind: "digest", channelId, batchId, attempt }),
         input: async () => {
           const signal = AbortSignal.any([request.signal, host.signal]);
-          return { ...input, newEvents: await preparePullRequests(input.newEvents, signal, lookupPullRequests, github) };
+          return { ...input, newEvents: await prepareSummaryDetails(input.newEvents, signal, lookupDetails, github) };
         },
         purpose: "digest",
       });
@@ -452,12 +531,17 @@ function readNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
+function positiveNumber(value: unknown) {
+  const number = readNumber(value);
+  if (number !== undefined && number > 0) return number;
+}
+
 function commitSha(value: unknown): string | undefined {
   const sha = readString(value);
   return sha && /^[0-9a-f]{40}$/i.test(sha) && !/^0+$/.test(sha) ? sha : undefined;
 }
 
-function summarizeEvent(repo: string, value: unknown, includePullRequestBody: boolean, token?: string): ProjectEvent | undefined {
+function summarizeEvent(repo: string, value: unknown, includeAnnouncementDetails: boolean, token?: string): ProjectEvent | undefined {
   const event = record(value);
   const id = readString(event?.id);
   const data = record(event?.payload);
@@ -486,8 +570,8 @@ function summarizeEvent(repo: string, value: unknown, includePullRequestBody: bo
         ...info,
         type,
         number,
-        title: includePullRequestBody ? pullRequestText(pr?.title, "title", token) : readString(pr?.title),
-        ...(includePullRequestBody && { pullRequestBody: pullRequestText(pr?.body, "body", token) }),
+        title: includeAnnouncementDetails ? pullRequestText(pr?.title, "title", token) : readString(pr?.title),
+        ...(includeAnnouncementDetails && { pullRequestBody: pullRequestText(pr?.body, "body", token) }),
         merged: typeof pr?.merged === "boolean" ? pr.merged : undefined,
         url: number === undefined ? base : `${base}/pull/${number}`,
       };
@@ -524,7 +608,15 @@ function summarizeEvent(repo: string, value: unknown, includePullRequestBody: bo
     case "ReleaseEvent": {
       const release = record(data.release);
       const tag = readString(release?.tag_name);
-      return { ...info, type, tag, title: readString(release?.name), url: tag ? `${base}/releases/tag/${encodeURIComponent(tag)}` : base };
+      const includeDetails = includeAnnouncementDetails && isReleaseAnnouncement(info.action);
+      return {
+        ...info, type, tag, title: includeDetails ? releaseText(release?.name, "title", token) : readString(release?.name),
+        url: tag ? `${base}/releases/tag/${encodeURIComponent(tag)}` : base,
+        ...(includeDetails && {
+          releaseBody: releaseText(release?.body, "body", token), releaseId: positiveNumber(release?.id),
+          releasePrerelease: typeof release?.prerelease === "boolean" ? release.prerelease : undefined,
+        }),
+      };
     }
     default:
       return undefined;
@@ -533,7 +625,7 @@ function summarizeEvent(repo: string, value: unknown, includePullRequestBody: bo
 
 export async function fetchProjectActivity(
   repos: readonly string[],
-  { signal, token, limit = 30, includePullRequestBody = false, fetcher = fetch }: FetchOptions = {},
+  { signal, token, limit = 30, includeAnnouncementDetails = false, fetcher = fetch }: FetchOptions = {},
 ): Promise<ProjectSnapshot> {
   const headers = githubHeaders(token);
   const repositories = await Promise.all(repos.map(async (repo) => {
@@ -546,7 +638,7 @@ export async function fetchProjectActivity(
       if (!response.ok) return { repo, unavailable: `HTTP ${response.status}` };
       const payload: unknown = await response.json();
       if (!Array.isArray(payload)) return { repo, unavailable: "Unexpected GitHub response" };
-      const events = payload.map((event: unknown) => summarizeEvent(repo, event, includePullRequestBody, token)).filter((event) => event !== undefined);
+      const events = payload.map((event: unknown) => summarizeEvent(repo, event, includeAnnouncementDetails, token)).filter((event) => event !== undefined);
       return { repo, events };
     } catch {
       return { repo, unavailable: "GitHub request failed" };
