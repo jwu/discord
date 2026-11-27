@@ -123,6 +123,12 @@ test("does not split a surrogate pair at a hard boundary", () => {
   assert.ok(parts[1].startsWith("😀"));
 });
 
+test("keeps CRLF together at a hard boundary", () => {
+  const before = "x".repeat(1899);
+  const after = `\r\n${"y".repeat(300)}`;
+  assert.deepEqual(splitDiscordReply(before + after), [before, after]);
+});
+
 test("closes and reopens a code fence with its language when a long line is split", () => {
   const code = "x".repeat(4200);
   const open = "```ts\n";
@@ -191,6 +197,28 @@ test("tilde fences reopen with the original indentation, marker and language", (
   assert.equal(parts.length, 3);
   assert.ok(parts.every((part) => part.startsWith(opening) && part.endsWith(closing) && part.length <= 1900));
   assert.equal(parts.map((part) => part.slice(opening.length, -closing.length)).join(""), code);
+});
+
+for (const [name, marker] of [["backticks", "```"], ["tildes", "~~~"]]) {
+  test(`keeps literal ${name} from closing a reopened code fence`, () => {
+    const opening = `${marker}ts\n`;
+    const closing = `\n${marker}`;
+    const code = `${"x".repeat(1890)}${marker}\n${"y".repeat(2400)}`;
+    const parts = splitDiscordReply(opening + code + closing);
+    assert.equal(parts.length, 3);
+    assert.ok(parts.every((part) => part.startsWith(opening) && part.endsWith(closing) && part.length <= 1900));
+    assert.ok(parts[1].startsWith(`${opening}x${marker}\n`));
+    assert.equal(parts.map((part) => part.slice(opening.length, -closing.length)).join(""), code);
+  });
+}
+
+test("falls back to the previous newline and retains code indentation when splitting the next line", () => {
+  const opening = "```ts\n";
+  const code = `x\n${" ".repeat(1890)}\`\`\`\n${"y".repeat(2400)}`;
+  const parts = splitDiscordReply(`${opening}${code}\n\`\`\``);
+  assert.equal(parts[0], `${opening}x\n\`\`\``);
+  assert.ok(parts[2].startsWith(`${opening}    \`\`\`\n`));
+  assert.ok(parts.every((part) => part.length <= 1900));
 });
 
 test("short answers are preserved verbatim even with a dangling code fence", () => {

@@ -88,7 +88,12 @@ export async function readReplyHistory(
 
 type CodeFence = { marker: string; opener: string };
 
+function isClosingFence(open: CodeFence, marker: string, rest: string) {
+  return marker[0] === open.marker[0] && marker.length >= open.marker.length && !rest.trim();
+}
+
 function codeFenceBoundaries(content: string, limit: number) {
+  // Standalone fences support up to three leading spaces. List-item fences are outside this grammar.
   const boundaries: { start: number; end: number; lineEnd: number; open?: CodeFence }[] = [];
   let open: CodeFence | undefined;
   for (const match of content.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm)) {
@@ -96,7 +101,7 @@ function codeFenceBoundaries(content: string, limit: number) {
     const start = match.index;
     const lineEnd = start + line.length;
     if (open) {
-      if (marker[0] !== open.marker[0] || marker.length < open.marker.length || rest.trim()) continue;
+      if (!isClosingFence(open, marker, rest)) continue;
       const markerLength = line.indexOf(marker) + marker.length;
       if (open.opener.length + markerLength > limit) continue;
       boundaries.push({ start, end: start + markerLength, lineEnd });
@@ -112,6 +117,38 @@ function codeFenceBoundaries(content: string, limit: number) {
   return boundaries;
 }
 
+function safeSplitPoint(content: string, end: number) {
+  const before = content.charCodeAt(end - 1);
+  const after = content.charCodeAt(end);
+  const splitsCrLf = before === 0x0d && after === 0x0a;
+  const splitsSurrogatePair = before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+  return splitsCrLf || splitsSurrogatePair ? end - 1 : end;
+}
+
+function keepLiteralFenceWithCode(content: string, start: number, end: number, fence: CodeFence) {
+  if (content[end - 1] === "\n") return end;
+  const match = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/.exec(content.slice(end));
+  if (!match || !isClosingFence(fence, match[1], match[2])) return end;
+
+  const lineStart = content.lastIndexOf("\n", end - 1) + 1;
+  let beforeMarker = end;
+  let spaces = match[0].indexOf(match[1]);
+  let withIndent = end;
+  while (beforeMarker > Math.max(start, lineStart)) {
+    const previous = content[beforeMarker - 1];
+    if (previous === " ") {
+      if (++spaces === 4 && beforeMarker - 1 > start) withIndent = beforeMarker - 1;
+    } else if (previous === fence.marker[0]) {
+      spaces = 0;
+    } else break;
+    beforeMarker--;
+  }
+  const withLeadingCode = safeSplitPoint(content, beforeMarker - 1);
+  if (withLeadingCode > start && withLeadingCode >= lineStart) return withLeadingCode;
+  // Preserve enough indentation if this part already starts at the previous newline.
+  return lineStart > start ? lineStart : withIndent;
+}
+
 export function splitDiscordReply(content: string): string[] {
   const limit = 1900;
   if (content.length <= limit) return content ? [content] : [];
@@ -119,7 +156,8 @@ export function splitDiscordReply(content: string): string[] {
   const fences = codeFenceBoundaries(content, limit);
   const closing = (end: number, fence: CodeFence) => `${content[end - 1] === "\n" ? "" : "\n"}${fence.marker}`;
   let fenceIndex = 0;
-  function cutAt(end: number) {
+  function cutAt(candidate: number) {
+    const end = safeSplitPoint(content, candidate);
     let index = fenceIndex;
     while (index < fences.length && fences[index].end <= end) index++;
     const next = fences[index];
@@ -146,17 +184,19 @@ export function splitDiscordReply(content: string): string[] {
     const next = fences[cut.index];
     // Keep the closing marker with its code, even when the following newline will need its own part.
     if (cut.open && next && next.end <= hardEnd) cut = cutAt(next.lineEnd <= hardEnd ? next.lineEnd : next.end);
-    while (cut.open && cut.end + closing(cut.end, cut.open).length > hardEnd) {
-      cut = cutAt(hardEnd - cut.open.marker.length - 1);
+    while (cut.open) {
+      const fitsClosing = cut.end + closing(cut.end, cut.open).length <= hardEnd;
+      const end = fitsClosing
+        ? keepLiteralFenceWithCode(content, start, cut.end, cut.open)
+        : hardEnd - cut.open.marker.length - 1;
+      if (end === cut.end) break;
+      cut = cutAt(end);
     }
 
-    let end = cut.end;
-    const lastUnit = content.charCodeAt(end - 1);
-    if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) end--;
-    const part = prefix + content.slice(start, end) + (cut.open ? closing(end, cut.open) : "");
+    const part = prefix + content.slice(start, cut.end) + (cut.open ? closing(cut.end, cut.open) : "");
     if (part.trim()) parts.push(part);
     fenceIndex = cut.index;
-    start = end;
+    start = cut.end;
   }
   return parts;
 }
