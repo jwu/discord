@@ -170,8 +170,9 @@ test("GitHub ask tools bound parallel GETs and return safe errors for HTTP failu
     assert.equal(new Headers(opts.headers).has("authorization"), false);
     const number = Number(String(url).split("/").at(-1));
     gets++;
-    if (number <= 4) return new Response("raw GitHub error", {
-      status: [401, 403, 404, 302][number - 1], headers: { location: "https://example.invalid/redirect", ignored: "raw GitHub header" },
+    const status = [401, 403, 404, 302][number - 1] ?? (number === 9 ? 429 : undefined);
+    if (status) return new Response("raw GitHub error", {
+      status, headers: { location: "https://example.invalid/redirect", ignored: "raw GitHub header" },
     });
     if (number === 5) throw new Error("raw GitHub transport error");
     return new Response(new ReadableStream({
@@ -195,11 +196,16 @@ test("GitHub ask tools bound parallel GETs and return safe errors for HTTP failu
       if (id === "status-7" || id === "status-8") assert.match(output, /查询次数上限/);
     }
     return fauxAssistantMessage("limited");
+  }, fauxAssistantMessage(githubCall("get_issue", repo, 9, "rate-limit"), { stopReason: "toolUse" }), (context) => {
+    assert.deepEqual(toolResults(context)["rate-limit"], { error: true, output: "GitHub 请求频率达到限制，请稍后再试。" });
+    return fauxAssistantMessage("rate limited");
   }], async (agent) => {
     assert.equal(await agent.ask(githubQuestion("limits", repo)), "limited");
     await responseCanceled.promise;
+    assert.equal(gets, 6);
+    assert.equal(await agent.ask(githubQuestion("rate-limit", repo)), "rate limited");
   }, { fetcher });
-  assert.equal(gets, 6);
+  assert.equal(gets, 7);
 });
 
 test("GitHub ask authorization stays with the original request across channels, busy admission and canceled replay", async () => {
