@@ -1,5 +1,5 @@
-import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, type Conversation, type ConversationId } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
+import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, Harness, type Conversation, type ConversationId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { BotModelRefs } from "./bot_models.ts";
@@ -34,7 +34,14 @@ type AgentOptions = { statePath: string; models: Models; modelRefs: BotModelRefs
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
 type BatchRequest = AgentRequest & BatchAttempt;
-export type SummaryGeneration = BatchAttempt & ({ kind: "announce" } | { kind: "digest"; channelId: string });
+type AnnouncementGeneration = BatchAttempt & { kind: "announce" };
+type DigestGeneration = BatchAttempt & { kind: "digest"; channelId: string };
+export type SummaryGeneration = AnnouncementGeneration | DigestGeneration;
+export type SummaryInspection = { status: "missing" | "running" } | { status: "settled"; content: string | null };
+
+export function summaryRequestId(batchId: string, attempt: number) {
+  return `announcement:${batchId}:${attempt}`;
+}
 
 function generationSessionKey(generation: SummaryGeneration) {
   const { batchId, attempt } = generation;
@@ -67,6 +74,8 @@ export type SummarizeDigestRequest = BatchRequest & {
   eventType: ProjectEvent["type"];
   events: DigestEvent[];
 };
+
+export type SummaryInput = AnnouncementGeneration | (DigestGeneration & Pick<SummarizeDigestRequest, "eventType" | "events">);
 
 type FetchOptions = {
   signal?: AbortSignal;
@@ -114,6 +123,15 @@ function digestMessage(content: string, omitted: DigestInput["omitted"]) {
   }
   footer += additionalRepos(omitted.byRepository.length - listed);
   return discordText(content, discordMessageLimit - footer.length) + footer;
+}
+
+async function summaryText(tx: Tx, result: SubmissionRecord) {
+  if (result.status !== "done" || result.type !== "input") return null;
+  const entry = await tx.entry(AssistantEntry, result.answer);
+  const message = entry?.model?.[0];
+  if (message?.role !== "assistant") return null;
+  return message.content.filter((part) => part.type === "text")
+    .map((part) => part.text).join("\n").trim() || null;
 }
 
 const LegacyConversations = defineDoc<Record<string, ConversationId>>({
@@ -178,16 +196,19 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
       }, context);
       const result = await submission.wait(context);
       signal.throwIfAborted();
-      if (result.status !== "done" || result.type !== "input") return null;
-      const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, result.answer), context);
-      const message = entry?.model?.[0];
-      if (message?.role !== "assistant") return null;
-      return message.content.filter((part) => part.type === "text")
-        .map((part) => part.text).join("\n").trim() || null;
+      return await conversation.commit((tx) => summaryText(tx, result), context);
     } catch (error) {
       if (signal.aborted) await onAbort?.(conversation);
       throw error;
     }
+  }
+
+  async function findGeneration(generation: SummaryGeneration, context: Context) {
+    const session = await harness.snapshot(SessionConversation, generationSessionKey(generation), context);
+    if (!session?.id) return;
+    const conversation = await harness.conversation(session.id, context);
+    if (!conversation) throw new Error("找不到对应的 Pi Durable 摘要会话");
+    return conversation;
   }
 
   return {
@@ -216,13 +237,24 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
       });
       return content ? digestMessage(content, input.omitted) : null;
     },
+    async inspectGeneration(generation: SummaryInput, signal: AbortSignal): Promise<SummaryInspection> {
+      const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+      const conversation = await findGeneration(generation, context);
+      if (!conversation) return { status: "missing" };
+      const result = await conversation.commit<SummaryInspection>(async (tx) => {
+        const submission = await tx.submissionByRequest(conversation.id, summaryRequestId(generation.batchId, generation.attempt));
+        if (!submission) return { status: "missing" };
+        if (submission.status === "queued" || submission.status === "placed") return { status: "running" };
+        return { status: "settled", content: await summaryText(tx, submission) };
+      }, context);
+      if (result.status !== "settled" || !result.content || generation.kind !== "digest") return result;
+      const { omitted } = digestInput(generation.eventType, generation.events);
+      return { status: "settled", content: digestMessage(result.content, omitted) };
+    },
     async abortGeneration(generation: SummaryGeneration, signal: AbortSignal) {
       const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-      const session = await harness.snapshot(SessionConversation, generationSessionKey(generation), context);
-      if (!session?.id) return; // The feed may have recorded its intent before the Durable submission.
-      const conversation = await harness.conversation(session.id, context);
-      if (!conversation) throw new Error("找不到待中止的 Pi Durable 会话");
-      await conversation.abort(context);
+      const conversation = await findGeneration(generation, context);
+      await conversation?.abort(context);
       signal.throwIfAborted();
     },
     close: () => harness.close(BACKGROUND_CONTEXT),

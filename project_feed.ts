@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import type { DigestEvent, ProjectEvent, ProjectSnapshot, SummarizeDigestRequest, SummarizeRequest, SummaryGeneration } from "./project_agent.ts";
+import { summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
+  type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
 type PendingSummary = { content: string | null; attempt: number; nonce: string | null; generation_started_at: number | null };
@@ -28,6 +29,7 @@ type FeedOptions = {
   now?: () => number;
   summarize: (request: SummarizeRequest) => Promise<string | null>;
   summarizeDigest?: (request: SummarizeDigestRequest) => Promise<string | null>;
+  inspectGeneration?: (generation: SummaryInput, signal: AbortSignal) => Promise<SummaryInspection>;
   abortGeneration?: (generation: SummaryGeneration, signal: AbortSignal) => Promise<void>;
   publish: (message: { content: string; nonce: string }, signal: AbortSignal) => Promise<unknown>;
   publishTimeoutMs?: number;
@@ -147,7 +149,7 @@ export function openProjectFeed(options: FeedOptions) {
 
 function createProjectFeed(db: DatabaseSync, {
   channelId, repos, announcementTypes, announcementIntervals, maxEventAgeMinutes = 60, now = Date.now,
-  summarize, summarizeDigest, abortGeneration, publish, publishTimeoutMs = 30_000, onError,
+  summarize, summarizeDigest, inspectGeneration, abortGeneration, publish, publishTimeoutMs = 30_000, onError,
 }: FeedOptions) {
   const subscribedRepos = new Set(repos);
   const includedTypes = new Set(announcementIntervals?.keys() ?? announcementTypes ?? defaultAnnouncementTypes);
@@ -249,17 +251,30 @@ function createProjectFeed(db: DatabaseSync, {
     });
   }
 
-  async function resumeGeneration(generation: SummaryGeneration, startedAt: number, signal: AbortSignal,
+  async function resumeGeneration(generation: SummaryInput, startedAt: number, signal: AbortSignal,
     resume: (signal: AbortSignal) => Promise<string | null>) {
     const remaining = startedAt + generationLifetimeMs - now();
-    if (remaining <= 0) {
-      if (!abortGeneration) throw new Error("缺少摘要生成中止处理器");
-      await abortGeneration(generation, AbortSignal.any([signal, AbortSignal.timeout(generationWaitMs)]));
-      console.warn(`频道 ${channelId} 的 ${generation.kind} 摘要生成超期，已确认会话空闲 (${generation.batchId}:${generation.attempt})`);
-      return { content: null, expired: true };
+    if (remaining > 0) {
+      const waitSignal = remaining < generationWaitMs ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal;
+      const content = await resume(waitSignal);
+      waitSignal.throwIfAborted();
+      return { content, retryNow: false };
     }
-    const content = await resume(AbortSignal.any([signal, AbortSignal.timeout(Math.min(remaining, generationWaitMs))]));
-    return { content, expired: false };
+
+    if (!inspectGeneration) throw new Error("缺少摘要生成状态查询处理器");
+    const original = await inspectGeneration(generation, signal);
+    signal.throwIfAborted();
+    if (original.status === "settled") return { content: original.content, retryNow: false };
+    if (original.status === "missing") return { content: null, retryNow: true };
+
+    if (!abortGeneration) throw new Error("缺少摘要生成中止处理器");
+    await abortGeneration(generation, signal);
+    signal.throwIfAborted();
+    const afterAbort = await inspectGeneration(generation, signal);
+    signal.throwIfAborted();
+    if (afterAbort.status === "running") throw new Error("超期摘要会话仍在运行");
+    console.warn(`频道 ${channelId} 的 ${generation.kind} 摘要生成超期，已确认会话空闲 (${generation.batchId}:${generation.attempt})`);
+    return { content: afterAbort.status === "settled" ? afterAbort.content : null, retryNow: true };
   }
 
   function ingest(repo: string, events: ProjectEvent[], oldestEventAt: number) {
@@ -344,14 +359,14 @@ function createProjectFeed(db: DatabaseSync, {
 
   function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
-    return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: `announcement:${batchId}:${attempt}`, signal });
+    return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal });
   }
 
   function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal) {
-    return summarize({ repo, events, batchId, attempt, requestId: `announcement:${batchId}:${attempt}`, signal });
+    return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal });
   }
 
-  async function publishDigests(signal: AbortSignal) {
+  async function publishDigests(signal: AbortSignal, generationSignal: () => AbortSignal | undefined) {
     const blockedTypes = new Set<ProjectEvent["type"]>();
     for (const { id: window } of readyWindows.all(channelId) as { id: number }[]) {
       signal.throwIfAborted();
@@ -368,8 +383,10 @@ function createProjectFeed(db: DatabaseSync, {
           let events = readDigestEvents(window);
           let id = digestId(channelId, eventType, events.map(({ event }) => event.id));
           if (startedAt !== null) {
-            const result = await resumeGeneration({ kind: "digest", channelId, batchId: id, attempt }, startedAt, signal,
-              (waitSignal) => summarizeWindow(eventType, events, id, attempt, waitSignal));
+            const waitSignal = generationSignal();
+            if (!waitSignal) continue;
+            const result = await resumeGeneration({ kind: "digest", channelId, eventType, events, batchId: id, attempt }, startedAt,
+              waitSignal, (resumeSignal) => summarizeWindow(eventType, events, id, attempt, resumeSignal));
             const filter = transaction(() => filterDigest(row));
             if (filter === "removed") continue;
             if (filter === "narrowed") {
@@ -382,14 +399,16 @@ function createProjectFeed(db: DatabaseSync, {
             } else {
               retryDigest.run(window);
               attempt++;
-              if (!result.expired) throw new Error("Agent 未返回摘要");
+              if (!result.retryNow) throw new Error("Agent 未返回摘要");
             }
           }
           if (!canPublish) continue;
           if (!content) {
+            const waitSignal = generationSignal();
+            if (!waitSignal) continue;
             if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
             startDigestGeneration.run(now(), window);
-            content = await summarizeWindow(eventType, events, id, attempt, AbortSignal.any([signal, AbortSignal.timeout(generationWaitMs)]));
+            content = await summarizeWindow(eventType, events, id, attempt, waitSignal);
             if (!content) {
               retryDigest.run(window);
               throw new Error("Agent 未返回摘要");
@@ -422,6 +441,8 @@ function createProjectFeed(db: DatabaseSync, {
       const oldestEventAt = Date.parse(snapshot.fetchedAt) - maxEventAgeMinutes * 60_000;
       if (!Number.isFinite(oldestEventAt)) throw new Error("GitHub 快照时间无效");
       const tickStartedAt = now();
+      const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(generationWaitMs)]);
+      const generationSignal = () => !waitSignal.aborted && now() < tickStartedAt + generationWaitMs ? waitSignal : undefined;
       if (dueWindow.get(channelId, tickStartedAt)) sealWindows.run(channelId, tickStartedAt);
       for (const activity of snapshot.repositories) {
         if (!subscribedRepos.has(activity.repo)) continue;
@@ -437,8 +458,13 @@ function createProjectFeed(db: DatabaseSync, {
           let { id, content, attempt } = row;
           const startedAt = row.generation_started_at;
           const queuedEvents = JSON.parse(row.events) as ProjectEvent[];
-          const resumed = startedAt === null ? undefined : await resumeGeneration({ kind: "announce", batchId: id, attempt }, startedAt, signal,
-            (waitSignal) => summarizeBatch(row.repo, queuedEvents, id, attempt, waitSignal));
+          let resumed: Awaited<ReturnType<typeof resumeGeneration>> | undefined;
+          if (startedAt !== null) {
+            const waitSignal = generationSignal();
+            if (!waitSignal) continue;
+            resumed = await resumeGeneration({ kind: "announce", batchId: id, attempt }, startedAt, waitSignal,
+              (resumeSignal) => summarizeBatch(row.repo, queuedEvents, id, attempt, resumeSignal));
+          }
           const paused = !row.nonce && !includedTypes.size;
           let events = queuedEvents;
           if (!row.nonce) {
@@ -463,13 +489,15 @@ function createProjectFeed(db: DatabaseSync, {
           } else if (resumed) {
             incrementAttempt.run(id);
             attempt++;
-            if (!resumed.expired) throw new Error("Agent 未返回摘要");
+            if (!resumed.retryNow) throw new Error("Agent 未返回摘要");
           }
           // Unconfirmed Discord sends keep their retry window when another batch fails.
           if (paused || blocked) continue;
           if (!content) {
+            const waitSignal = generationSignal();
+            if (!waitSignal) continue;
             startPendingGeneration.run(now(), id);
-            content = await summarizeBatch(row.repo, events, id, attempt, AbortSignal.any([signal, AbortSignal.timeout(generationWaitMs)]));
+            content = await summarizeBatch(row.repo, events, id, attempt, waitSignal);
             if (!content) {
               incrementAttempt.run(id);
               throw new Error("Agent 未返回摘要");
@@ -490,7 +518,7 @@ function createProjectFeed(db: DatabaseSync, {
           onError(row.repo, error instanceof Error ? error.name : "Unknown error");
         }
       }
-      await publishDigests(signal);
+      await publishDigests(signal, generationSignal);
     },
     hasUnconfirmedSends() {
       return pendingSettlements.size > 0 || Boolean(unconfirmed.get(channelId, channelId));
