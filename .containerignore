@@ -8,6 +8,7 @@
 !project_agent.ts
 !project_channels.ts
 !project_feed.ts
+!project_poll.ts
 !deploy/
 deploy/*
 !deploy/container-entrypoint.sh

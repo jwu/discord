@@ -52,6 +52,8 @@ podman tag "$release_image" localhost/discord-project-bot:local
 
 Quadlet 把 `settings.json` 只读挂载到 `/run/discord-bot/settings.json`，容器用该文件启动。正式配置的 `DISCORD_MODEL_PROVIDER` 设为 `magpie`，`MAGPIE_BASE_URL` 设为 `http://127.0.0.1:3425/v1`。默认生产状态目录挂载到 `/state`，`STATE_PATH` 设为 `/state/github-discord.sqlite3`，`DISCORD_ASK_STATE_PATH` 设为 `/state/discord-ask.sqlite3`。问答库继续使用原路径。
 
+频道可在订阅对象中用 `pollIntervalSeconds` 覆盖全局 `POLL_INTERVAL_SECONDS`，更新配置后重启 Bot 即可应用。[频道订阅配置](../README.md#频道订阅)
+
 ### 迁移已有播报库
 
 首次从共享播报库切换到按频道存库时，在完成 Release 检查、构建和预热后，按下面的步骤迁移一次，再启动正式服务。命令从旧 `bot.env` 读取原频道 ID，确认新配置仍订阅该频道，然后用 `sqlite3` 的备份命令复制已见事件和待发队列。旧库保留在原路径。如果旧部署使用不同的配置或状态目录，按实际路径调整。全新部署直接进入启动步骤。

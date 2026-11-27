@@ -21,12 +21,21 @@ export const defaultAnnouncementTypes = [
 export type ProjectChannel = {
   repos: readonly string[];
   announcementTypes?: readonly ProjectEvent["type"][];
+  pollIntervalSeconds: number;
   feedStatePath: string;
   askScope: string;
 };
 
+function parsePollIntervalSeconds(value: unknown, setting: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 60 || value > 2_147_483) {
+    throw new Error(`${setting} 必须是 60 到 2147483 之间的整数`);
+  }
+  return value;
+}
+
 export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) {
   const channels = new Map<string, ProjectChannel>();
+  const defaultPollIntervalSeconds = parsePollIntervalSeconds(Number(env.POLL_INTERVAL_SECONDS || "300"), "POLL_INTERVAL_SECONDS");
   const statePath = env.STATE_PATH || "github-discord.sqlite3";
   const stateFile = parse(statePath);
   const legacyChannel = env.DISCORD_CHANNEL_ID?.trim();
@@ -51,11 +60,15 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
     if (channels.has(id)) throw new Error(`频道 ${id} 重复配置了仓库订阅`);
     let values = subscription;
     let announcementTypes: ProjectChannel["announcementTypes"];
+    let pollIntervalSeconds = defaultPollIntervalSeconds;
     if (subscription && typeof subscription === "object" && !Array.isArray(subscription)) {
-      if (Object.keys(subscription).some((key) => key !== "repos" && key !== "events")) {
-        throw new Error(`${setting} 中频道 ${id} 的订阅对象只支持 repos 和 events`);
+      if (Object.keys(subscription).some((key) => key !== "repos" && key !== "events" && key !== "pollIntervalSeconds")) {
+        throw new Error(`${setting} 中频道 ${id} 的订阅对象只支持 repos、events 和 pollIntervalSeconds`);
       }
       values = "repos" in subscription ? subscription.repos : undefined;
+      if ("pollIntervalSeconds" in subscription) {
+        pollIntervalSeconds = parsePollIntervalSeconds(subscription.pollIntervalSeconds, `${setting} 中频道 ${id} 的 pollIntervalSeconds`);
+      }
       if ("events" in subscription) {
         const names = subscription.events;
         if (!Array.isArray(names) || !names.every((name): name is keyof typeof announcementEventTypes =>
@@ -76,7 +89,7 @@ export function projectChannels(env: NodeJS.ProcessEnv, channelRepos?: unknown) 
       throw new Error(`${setting} 必须为每个频道配置至少一个有效的 owner/repo`);
     }
     const askScope = createHash("sha256").update(JSON.stringify([...repos].sort())).digest("hex");
-    channels.set(id, { repos, announcementTypes, feedStatePath, askScope });
+    channels.set(id, { repos, announcementTypes, pollIntervalSeconds, feedStatePath, askScope });
   }
 
   if (channelRepos === undefined && !subscriptionsFile && (legacyChannel || legacyRepos || !subscriptions)) {
