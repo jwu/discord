@@ -255,7 +255,7 @@ healthy_start() {
     systemctl --user is-active --quiet "$bot" || fail 'Bot 在健康检查期间停止'
     systemctl --user is-active --quiet "$egress" || fail '出口服务在健康检查期间停止'
     if ((steady > 0)) || podman logs "$container" 2>/dev/null |
-      grep -E '^已在服务器 [0-9]{17,20} 注册 /ask，播报及问答频道为 [0-9]{17,20}(, [0-9]{17,20})*$' >/dev/null; then
+      grep -Ex 'discord-project-bot ready|已在服务器 [0-9]{17,20} 注册 /ask，播报及问答频道为 [0-9]{17,20}(, [0-9]{17,20})*' >/dev/null; then
       steady=$((steady + 1))
       if ((steady == 6)); then return 0; fi
     fi

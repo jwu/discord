@@ -14,7 +14,7 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 
 在 Mac 的仓库目录使用 Node.js 24、npm 和 OpenSSH。为 `macmini-2012` 配置 SSH 别名及密钥认证，并先通过可信渠道核验目标机的主机密钥，将它加入本机的 `known_hosts`。部署使用严格主机密钥检查和非交互认证。本机配置必须是当前用户拥有的 `0600` 普通文件，经 SSH 标准输入传送。
 
-目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。候选 Release 需包含镜像里的 `check_settings.ts`。从共享播报库升级时，先按下文完成一次[迁移](#迁移已有播报库)。
+目标机使用支持 Quadlet 的 Linux x86_64 或 aarch64，部署用户需启用 systemd linger，能访问用户级 systemd，并可运行 rootless Podman。目标机还需 Git、GNU coreutils、`flock`、GitHub CLI 和服务使用的 `/usr/bin/node`。确认目标机上的 `gh` 已登录并可以查询 `jwu/discord`，checkout 的 `origin` 指向该仓库且可拉取发布 tag。代理和 Magpie 分别监听 `127.0.0.1:7890` 和 `127.0.0.1:3425`。通过一键部署发布的 Release 必须在镜像中包含 `check_settings.ts`，并在 Discord Ready 初始化完成、播报启动后调用 `bot_ready.ts` 的 `logReady()` 输出就绪标记。从共享播报库升级时，先按下文完成一次[迁移](#迁移已有播报库)。
 
 ```sh
 npm run deploy -- v1.2.3
@@ -25,7 +25,7 @@ npm run deploy -- --rollback
 
 `--host`、`--remote-dir` 和 `--settings` 的默认值如上。`--dry-run` 会预检、在目标机原生构建候选镜像，并在候选镜像内离线校验暂存配置。临时配置和 worktree 会清除，构建缓存可供后续部署复用。运行中的服务、安装文件和发布指针保持原状。
 
-正式切换会停止 Bot，复制整个状态目录，再替换配置、单元和转发脚本，更新 `:local` 镜像标签并启动服务。镜像更新会使用当前启动的容器 ID 检查 `/ask` 注册日志，要求 Bot 和出口服务保持 active、Bot 的 systemd 启动 ID 保持一致且自动重启计数为零。启动后的健康检查窗口约为两分钟，就绪后还会在窗口内连续观察至少十秒。
+正式切换会停止 Bot，复制整个状态目录，再替换配置、单元和转发脚本，更新 `:local` 镜像标签并启动服务。健康检查读取本次启动的容器日志，以独立一行 `discord-project-bot ready` 或旧版 `已在服务器 … 注册 /ask，播报及问答频道为 …` 判定就绪。旧日志兼容仍含配置校验入口的早期 Release，以及回滚后的旧版本。Bot 和出口服务均须保持 active，且 Bot 的 systemd 启动 ID 保持一致、自动重启计数为零。启动后的健康检查窗口约为两分钟，就绪后还会在窗口内连续观察至少十秒。
 
 发布记录和备份保存在目标机的 `~/.local/share/discord-bot-releases/`（`0700`）。`active` 文件中的 `current` 和 `previous` 两行分别指向当前记录和上一次切换前的记录。后者的 `state/` 保存停机时复制的整个状态目录，包括存在的 `.sqlite3`、`-wal` 和 `-shm` 文件。`--rollback` 会还原上一套文件、镜像和状态，并把撤下的一套保存为新的 `previous`。切换失败会恢复切换前的状态。恢复数据库会丢弃备份之后的写入，失败窗口内已发出的播报可能重发。全新安装失败时会清除本次的启动文件、`:local` 标签以及新建的状态，并让服务保持停止。首次在已有手工部署上运行时会备份正在使用的版本。
 

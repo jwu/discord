@@ -112,9 +112,10 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
   const mark = (name: string, value: string) => writeFileSync(join(root, name), value);
   const read = (name: string) => existsSync(join(root, name)) ? readFileSync(join(root, name), "utf8") : "";
   const unmark = (name: string) => rmSync(join(root, name), { force: true });
-  for (const cmd of ["uname", "id", "stat", "mv", "flock", "loginctl", "node", "sleep", "gh", "git", "podman", "systemctl"]) {
+  for (const cmd of ["uname", "id", "stat", "mv", "flock", "loginctl", "node", "gh", "git", "podman", "systemctl"]) {
     writeFileSync(join(path, cmd), `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(dispatcher)} ${cmd} "$@"\n`, { mode: 0o700 });
   }
+  writeFileSync(join(path, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   if (existing) {
     for (const file of files) {
       mkdirSync(dirname(file), { recursive: true });
@@ -146,7 +147,7 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
   return { releases, files, database, mark, read, unmark, run, pointer };
 }
 
-test("deploy uses a native build and saves private records, and manual rollback restores the previous state", async (context) => {
+test("deployment accepts the stable readiness marker and manual rollback accepts the legacy log", async (context) => {
   const env = fixture(context);
   const deploy = await env.run();
   assert.equal(deploy.status, 0, deploy.stderr);
@@ -166,6 +167,25 @@ test("deploy uses a native build and saves private records, and manual rollback 
   assert.match(env.pointer("current"), /^v1\.0\.0-/);
   for (const path of env.files) assert.equal(readFileSync(path, "utf8"), `old ${path.split("/").at(-1)}`);
   env.database.forEach((file, index) => assert.equal(readFileSync(file, "utf8"), `original data ${index}`));
+});
+
+test("deployment accepts the legacy readiness log from a candidate with the config checker", async (context) => {
+  const env = fixture(context, false);
+  env.mark("candidate-logs", "legacy");
+  const result = await env.run();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(env.read("local-id"), candidateId);
+});
+
+test("deployment times out without either readiness log and restores the previous release", async (context) => {
+  const env = fixture(context);
+  env.mark("candidate-logs", "unrelated");
+  const result = await env.run();
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stderr, /未在健康检查窗口内达到稳定就绪状态/);
+  assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+  assert.equal(env.read("local-id"), oldId);
+  assert.equal(existsSync(join(env.releases, "active")), false);
 });
 
 test("failed remote prechecks leave the release directory and services untouched", async (context) => {

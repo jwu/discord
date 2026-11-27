@@ -1,6 +1,7 @@
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { logReady } from "../bot_ready.ts";
 
 const [, , command, ...args] = process.argv;
 const root = process.env.STUB_ROOT;
@@ -52,7 +53,7 @@ switch (command) {
     break;
   }
   case "loginctl": output(read("no-linger") ? "no" : "yes"); break;
-  case "node": case "sleep": break;
+  case "node": break;
   case "gh":
     if (readFileSync(0).length) throw new Error("Preflight received configuration on stdin");
     output(read("unpublished") ? "false" : "true");
@@ -100,7 +101,10 @@ switch (command) {
       case "inspect": output(read("invocation").padStart(64, "0")); break;
       case "logs": {
         if (args[1] !== read("invocation").padStart(64, "0")) process.exit(1);
-        output("已在服务器 123456789012345678 注册 /ask，播报及问答频道为 123456789012345679");
+        const log = read("local-id") === candidateId ? read("candidate-logs") || "ready" : "legacy";
+        if (log === "ready") logReady();
+        else if (log === "legacy") output("已在服务器 123456789012345678 注册 /ask，播报及问答频道为 123456789012345679");
+        else output("waiting for discord-project-bot ready");
         break;
       }
       default: throw new Error(`Unexpected podman operation ${args[0]}`);
