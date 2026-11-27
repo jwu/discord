@@ -112,7 +112,7 @@ function fixture(context: { after: (fn: () => void) => void }, existing = true) 
   const mark = (name: string, value: string) => writeFileSync(join(root, name), value);
   const read = (name: string) => existsSync(join(root, name)) ? readFileSync(join(root, name), "utf8") : "";
   const unmark = (name: string) => rmSync(join(root, name), { force: true });
-  for (const cmd of ["uname", "id", "stat", "du", "df", "mv", "flock", "loginctl", "node", "gh", "git", "podman", "systemctl"]) {
+  for (const cmd of ["uname", "id", "stat", "du", "df", "mktemp", "mv", "flock", "loginctl", "node", "gh", "git", "podman", "systemctl"]) {
     writeFileSync(join(path, cmd), `#!/bin/sh\nif ( : <&8 ) 2>/dev/null; then echo 'child unexpectedly inherited FD 8' >&2; exit 96; fi\nexec ${shellQuote(process.execPath)} ${shellQuote(dispatcher)} ${cmd} "$@"\n`, { mode: 0o700 });
   }
   writeFileSync(join(path, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
@@ -509,6 +509,29 @@ test("TERM after displacing manual rollback state restores it and cleans the sta
     assert.equal(env.read("container-image"), candidateId);
     env.database.forEach((path, index) => assert.equal(readFileSync(path, "utf8"), `current data ${index}`));
   }));
+});
+
+test("manual rollback never uses or removes a stale stage with the old derived name", async (context) => {
+  const env = fixture(context);
+  const deploy = await env.run();
+  assert.equal(deploy.status, 0, deploy.stdout + deploy.stderr);
+  env.database.forEach((path, index) => writeFileSync(path, `current data ${index}`));
+
+  env.mark("seed-stale-state-stage", "yes");
+  env.mark("fail-state-mktemp", "yes");
+  const refused = await env.run("rollback");
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  const stale = env.read("stale-state-stage");
+  assert.ok(stale);
+  assert.equal(readFileSync(join(stale, "displaced", "feed.sqlite3"), "utf8"), "unrelated state from an earlier run");
+  env.database.forEach((path, index) => assert.equal(readFileSync(path, "utf8"), `current data ${index}`));
+
+  env.unmark("fail-state-mktemp");
+  const rollback = await env.run("rollback");
+  assert.equal(rollback.status, 0, rollback.stdout + rollback.stderr);
+  env.database.forEach((path, index) => assert.equal(readFileSync(path, "utf8"), `original data ${index}`));
+  assert.equal(readFileSync(join(env.read("stale-state-stage"), "displaced", "feed.sqlite3"), "utf8"), "unrelated state from an earlier run");
+  assert.equal(readFileSync(join(stale, "displaced", "feed.sqlite3"), "utf8"), "unrelated state from an earlier run");
 });
 
 test("HUP clears staged settings before the switch, and INT and TERM roll back during the switch", async (context) => {

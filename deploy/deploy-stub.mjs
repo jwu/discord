@@ -54,6 +54,22 @@ switch (command) {
     output(`Avail\n${free}`);
     break;
   }
+  case "mktemp": {
+    const template = args.at(-1);
+    if (template.endsWith("/.discord-state.XXXXXX") && read("fail-state-mktemp")) process.exit(1);
+    const result = spawnSync("/usr/bin/mktemp", args, { encoding: "utf8" });
+    process.stdout.write(result.stdout);
+    process.stderr.write(result.stderr);
+    process.exitCode = result.status ?? 1;
+    if (result.status === 0 && template === join(releases, ".stage.XXXXXX") && read("seed-stale-state-stage")) {
+      const suffix = result.stdout.trim().split(".").at(-1);
+      const stale = join(state, "..", `.discord-state.${suffix}`);
+      mkdirSync(join(stale, "displaced"), { recursive: true });
+      writeFileSync(join(stale, "displaced", "feed.sqlite3"), "unrelated state from an earlier run");
+      write("stale-state-stage", stale);
+    }
+    break;
+  }
   case "mv": {
     // BSD mv has no -T flag. The fixture's rename destinations never name existing directories.
     if (read("fail-install") && args.at(-1).endsWith("/discord-bot-egress.service")) {
