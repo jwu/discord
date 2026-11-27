@@ -8,7 +8,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY bot_models.ts bot_settings.ts bot_shutdown.ts discord_bot.ts discord_mention.ts discord_publish.ts discord_reply.ts project_agent.ts project_channels.ts project_feed.ts project_poll.ts ./
+COPY bot_models.ts bot_ready.ts bot_settings.ts bot_shutdown.ts check_settings.ts discord_bot.ts discord_mention.ts discord_publish.ts discord_reply.ts project_agent.ts project_channels.ts project_feed.ts project_poll.ts ./
 COPY deploy/container-entrypoint.sh deploy/container-proxy.conf ./
 
 USER node
