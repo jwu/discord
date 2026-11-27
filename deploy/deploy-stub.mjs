@@ -117,7 +117,13 @@ switch (command) {
     break;
   }
   case "loginctl": output(read("no-linger") ? "no" : "yes"); break;
-  case "node": break;
+  case "node": {
+    if (args[0] === "--input-type=commonjs" && args[1] === "-") {
+      const result = spawnSync(process.execPath, args, { stdio: "inherit" });
+      process.exitCode = result.status ?? 1;
+    }
+    break;
+  }
   case "gh":
     if (readFileSync(0).length) throw new Error("Preflight received configuration on stdin");
     output(read("unpublished") ? "false" : "true");
@@ -127,6 +133,7 @@ switch (command) {
     if (args[2] === "rev-parse") output(args[1]);
     else if (args[2] === "remote") output("git@github.com:jwu/discord.git");
     else if (args[3] === "add") {
+      write("checkout-umask", process.umask().toString(8).padStart(3, "0"));
       mkdirSync(join(args[5], "deploy"), { recursive: true });
       for (const file of ["discord-bot.container", "discord-bot-egress.service", "egress-relay.mjs"]) {
         copyFileSync(join(repo, "deploy", file), join(args[5], "deploy", file));
@@ -177,6 +184,16 @@ switch (command) {
             fs.linkSync = link;
             syncBuiltinESMExports();
           }
+          break;
+        }
+        const stage = join(mounted, "..");
+        write("validation-umask", process.umask().toString(8).padStart(3, "0"));
+        write("validation-modes", [stage, mounted, join(stage, "validation.log")].map(path => (statSync(path).mode & 0o777).toString(8)).join(" "));
+        const failure = read("fail-validation");
+        if (failure) {
+          output("private-output-marker https://fake-log.invalid/app/private-url-path");
+          console.error(failure);
+          process.exitCode = 1;
           break;
         }
         const result = spawnSync(process.execPath, [join(repo, "check_settings.ts"), mounted], { stdio: "inherit" });
