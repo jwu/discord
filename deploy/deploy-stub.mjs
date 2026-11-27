@@ -1,5 +1,6 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { logReady } from "../bot_ready.ts";
 
@@ -154,11 +155,26 @@ switch (command) {
           if (read(bot) || !args.includes(`${state}:/state:rw`)) throw new Error("Migration ran without stopping the Bot or mounting state");
           const { migrateFeed } = await import("../migrate_feed.ts");
           process.umask(0o077);
+          const link = fs.linkSync;
+          if (read("fail-second-migration-link")) {
+            let links = 0;
+            fs.linkSync = (source, target) => {
+              if (++links === 2) throw Object.assign(new Error("fixture second link failure"), { code: "EIO" });
+              link(source, target);
+              write("first-migration-link", target);
+            };
+            syncBuiltinESMExports();
+          }
           try {
             await migrateFeed(mounted, BigInt(args.at(-1)), state);
           } catch (error) {
+            const first = read("first-migration-link");
+            if (first) write("after-migration-link", existsSync(first) ? "present" : "withdrawn");
             write("migration-error", error.message);
             process.exitCode = 1;
+          } finally {
+            fs.linkSync = link;
+            syncBuiltinESMExports();
           }
           break;
         }

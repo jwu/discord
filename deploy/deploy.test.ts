@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -172,7 +173,7 @@ const migrationSettings = {
   DISCORD_CHANNEL_REPOS: { ...validSettings.DISCORD_CHANNEL_REPOS, [channelB]: ["sample/repo"] },
 };
 
-function seedSharedFeed(path: string, schema: "base" | "queue" | "unrouted" | "bad-check") {
+function seedSharedFeed(path: string, schema: "base" | "queue" | "unrouted" | "bad-check" | "bad-second-copy") {
   const db = new DatabaseSync(path);
   try {
     db.exec(`
@@ -183,7 +184,7 @@ function seedSharedFeed(path: string, schema: "base" | "queue" | "unrouted" | "b
     `);
     if (schema === "bad-check") db.exec("PRAGMA ignore_check_constraints = ON; INSERT INTO seen VALUES ('broken');");
     if (schema === "unrouted") db.exec("CREATE TABLE pending_announcements (id TEXT PRIMARY KEY); INSERT INTO pending_announcements VALUES ('unknown');");
-    if (schema !== "queue") return;
+    if (schema !== "queue" && schema !== "bad-second-copy") return;
     db.exec(`
       CREATE TABLE pending_announcements (
         id TEXT PRIMARY KEY,
@@ -191,12 +192,13 @@ function seedSharedFeed(path: string, schema: "base" | "queue" | "unrouted" | "b
         repo TEXT NOT NULL,
         events TEXT NOT NULL,
         content TEXT,
-        attempt INTEGER NOT NULL DEFAULT 0
+        attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0)
       );
     `);
     const insert = db.prepare("INSERT INTO pending_announcements VALUES (?, ?, 'sample/repo', '[]', ?, ?)");
     insert.run("pending-a", channelA, "private queued summary", 2);
-    insert.run("pending-b", channelB, null, 0);
+    if (schema === "bad-second-copy") db.exec("PRAGMA ignore_check_constraints = ON");
+    insert.run("pending-b", channelB, null, schema === "bad-second-copy" ? -1 : 0);
     insert.run("pending-removed", removedChannel, null, 0);
   } finally {
     db.close();
@@ -237,6 +239,7 @@ test("first deployment migrates tagged pending items to separate channel databas
     const path = join(directory, `github-discord.${channel}.sqlite3`);
     assert.equal(statSync(path).mode & 0o777, 0o600);
     assert.deepEqual(readFeed(path), { repositories: ["sample/repo"], seen: ["seen-a", "seen-b"], pending: [pending] });
+    assert.equal(readFileSync(path).includes("private queued summary"), channel === channelA);
   }
   const first = new DatabaseSync(join(directory, `github-discord.${channelA}.sqlite3`), { readOnly: true });
   try {
@@ -266,6 +269,131 @@ test("migration retains baseline-only history, discards unroutable queues, and s
     db.close();
     await migrateFeed(settings, 0n, directory);
     assert.deepEqual(readFeed(newFeed).seen, ["newer", "seen-a", "seen-b"]);
+  }
+});
+
+test("a failed check of the second channel leaves both targets unpublished", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(source, "bad-second-copy");
+  const publish = context.mock.method(fs, "linkSync");
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(migrateFeed(settings, 0n, directory), /未通过 quick_check/);
+    assert.equal(publish.mock.callCount(), 0);
+  } finally {
+    publish.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readdirSync(directory).sort(), ["fake-config", "github-discord.sqlite3"]);
+});
+
+test("a second link failure withdraws the first before the deployment restores state", async (context) => {
+  const env = fixture(context);
+  const directory = dirname(env.database[0]);
+  const source = join(directory, "github-discord.sqlite3");
+  seedSharedFeed(source, "queue");
+  const original = readFileSync(source);
+  env.mark("fail-second-migration-link", "yes");
+  const result = await env.run("deploy", migrationSettings);
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.equal(env.read("first-migration-link"), join(directory, `github-discord.${channelA}.sqlite3`));
+  assert.equal(env.read("after-migration-link"), "withdrawn");
+  assert.match(env.read("migration-error"), /已撤回本次发布的副本/);
+  assert.match(result.stdout, /已恢复原部署并通过健康检查/);
+  assert.equal(env.read("container-image"), oldId);
+  assert.equal(env.read("local-id"), oldId);
+  assert.deepEqual(readFileSync(source), original);
+  assert.deepEqual(readdirSync(directory).filter((name) => name.startsWith("github-discord")), ["github-discord.sqlite3"]);
+});
+
+test("a target created during staging survives a rejected publish", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const raced = join(directory, `github-discord.${channelB}.sqlite3`);
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(join(directory, "github-discord.sqlite3"), "base");
+  const mkdtemp = fs.mkdtempSync;
+  const mkdir = context.mock.method(fs, "mkdtempSync", (prefix: string) => {
+    const stage = mkdtemp(prefix);
+    writeFileSync(raced, "file created by another process");
+    return stage;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(migrateFeed(settings, 0n, directory), /目标库已存在/);
+  } finally {
+    mkdir.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(raced, "utf8"), "file created by another process");
+  assert.equal(existsSync(join(directory, `github-discord.${channelA}.sqlite3`)), false);
+  assert.ok(!readdirSync(directory).some((name) => name.startsWith(".feed-migration.")));
+});
+
+test("withdrawal preserves a target replaced with a different inode during publish", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const first = join(directory, `github-discord.${channelA}.sqlite3`);
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(join(directory, "github-discord.sqlite3"), "base");
+  const link = fs.linkSync;
+  const publisher = context.mock.method(fs, "linkSync", (source: string, target: string) => {
+    if (target === first) {
+      link(source, target);
+      return;
+    }
+    rmSync(first);
+    writeFileSync(first, "replacement inode from another process");
+    throw Object.assign(new Error("fixture link failure"), { code: "EIO" });
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(migrateFeed(settings, 0n, directory), /播报库发布失败/);
+  } finally {
+    publisher.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(first, "utf8"), "replacement inode from another process");
+});
+
+test("migration cleans empty sidecars created by opening a clean WAL database", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(source, "base");
+  const db = new DatabaseSync(source);
+  db.exec("PRAGMA journal_mode = WAL; INSERT INTO seen VALUES ('checkpointed');");
+  db.close();
+  for (const suffix of ["-wal", "-shm"]) assert.equal(existsSync(source + suffix), false);
+  const original = readFileSync(source);
+  await migrateFeed(settings, 0n, directory);
+  for (const suffix of ["-wal", "-shm"]) assert.equal(existsSync(source + suffix), false);
+  assert.deepEqual(readFileSync(source), original);
+  assert.deepEqual(readFeed(join(directory, `github-discord.${channelA}.sqlite3`)).seen, ["checkpointed", "seen-a", "seen-b"]);
+});
+
+test("migration reads uncheckpointed data without deleting an existing WAL or shm", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(source, "base");
+  const writer = new DatabaseSync(source);
+  try {
+    writer.exec("PRAGMA journal_mode = WAL; INSERT INTO seen VALUES ('uncheckpointed');");
+    const original = readFileSync(source);
+    const wal = readFileSync(`${source}-wal`);
+    await migrateFeed(settings, 0n, directory);
+    assert.deepEqual(readFileSync(source), original);
+    assert.deepEqual(readFileSync(`${source}-wal`), wal);
+    assert.ok(existsSync(`${source}-shm`));
+    assert.deepEqual(readFeed(join(directory, `github-discord.${channelA}.sqlite3`)).seen, ["seen-a", "seen-b", "uncheckpointed"]);
+  } finally {
+    writer.close();
   }
 });
 
