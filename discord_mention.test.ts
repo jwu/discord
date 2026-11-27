@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ApplicationCommandType, MessageReferenceType, MessageType, type MessageReplyOptions } from "discord.js";
-import { createMentionHandler, removeLegacyAskCommand } from "./discord_mention.ts";
-import type { ReplyMessage } from "./discord_reply.ts";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
+import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
+import { untilAborted, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
+import { openProjectAgent } from "./project_agent.ts";
 
 const botId = "123";
 const snapshot = { fetchedAt: "now", repositories: [{ repo: "owner/repo", events: [] }] };
@@ -40,7 +43,7 @@ function harness(overrides: Partial<Options> = {}) {
     onError: (error) => assert.fail(String(error)),
     ...overrides,
   });
-  function receive(fields: Partial<Incoming> = {}, threadParentId?: string | null) {
+  function receive(fields: Partial<Incoming> = {}, threadParentId?: string | null, sendPart?: SendReplyPart) {
     const message: Incoming = {
       id: "question", guildId: "guild", channelId: "channel", author: { id: "user" }, content: `<@${botId}> What's new?`,
       webhookId: null, system: false, type: MessageType.Default, reference: null,
@@ -52,10 +55,10 @@ function harness(overrides: Partial<Options> = {}) {
         typings.push(message.channelId);
         throw new Error("typing unavailable");
       },
-      sendPart: async (options, previousId) => {
+      sendPart: sendPart ?? (async (options, previousId) => {
         replies.push({ target: previousId ?? message.id, options });
         return { id: `reply-${replies.length}` };
-      },
+      }),
     });
   }
   return { receive, replies, questions, activity, references, typings };
@@ -183,6 +186,82 @@ test("rejects a reply received while busy even if its reference resolves after t
   assert.match(replies.at(-1)?.options.content ?? "", /稍后/);
 });
 
+test("a slow reply lookup reserves the slot before a later mention", async () => {
+  for (const targetIsBot of [true, false]) {
+    const target = Promise.withResolvers<ReplyMessage>();
+    const { receive, activity, replies } = harness({ fetchMessage: () => target.promise });
+    const lookup = receive({ id: "slow-reply", type: MessageType.Reply, reference: botReference, content: "More?" });
+    await receive({ id: "late-mention" });
+    assert.equal(activity.length, 0);
+    assert.equal(replies[0].target, "late-mention");
+    assert.match(replies[0].options.content ?? "", /稍后/);
+    target.resolve(targetIsBot ? botMessage : { ...botMessage, author: { id: "person" } });
+    await lookup;
+    await receive({ id: "after-lookup" });
+    assert.deepEqual(replies.map(({ target }) => target),
+      targetIsBot ? ["late-mention", "slow-reply", "after-lookup"] : ["late-mention", "after-lookup"]);
+    assert.equal(activity.length, targetIsBot ? 2 : 1);
+  }
+});
+
+test("a timed-out Durable request aborts the provider and holds the slot until generation ends", { timeout: 5000 }, async ({ mock, signal }) => {
+  const requestDeadline = new AbortController();
+  const cancellationDeadline = new AbortController();
+  const nativeTimeout = AbortSignal.timeout;
+  mock.method(AbortSignal, "timeout", (milliseconds: number) => {
+    if (milliseconds === 90_000 && !requestDeadline.signal.aborted) return requestDeadline.signal;
+    if (milliseconds === 10_000) return cancellationDeadline.signal;
+    return nativeTimeout(milliseconds);
+  });
+  const started = Promise.withResolvers<AbortSignal>();
+  const providerAborted = Promise.withResolvers<true>();
+  const releaseProvider = Promise.withResolvers<void>();
+  const durableIdle = Promise.withResolvers<void>();
+  const models = createModels();
+  const faux = fauxProvider();
+  models.setProvider(faux.provider);
+  faux.setResponses([async (_context, options) => {
+    assert.ok(options?.signal);
+    options.signal.addEventListener("abort", () => providerAborted.resolve(true), { once: true });
+    started.resolve(options.signal);
+    await releaseProvider.promise;
+    return fauxAssistantMessage("Too late");
+  }, fauxAssistantMessage("Next answer")]);
+  const agent = await openProjectAgent({ statePath: ":memory:", models, model: { provider: "faux", modelId: "faux-1" } });
+  try {
+    const { receive, activity, replies } = harness({ ask: (request) => agent.ask({
+      ...request,
+      onCancellation: (stopped) => {
+        request.onCancellation?.(stopped);
+        durableIdle.resolve(stopped);
+      },
+    }) });
+    const first = receive({ id: "first" });
+    const providerSignal = await untilAborted(signal, () => started.promise);
+    assert.equal(providerSignal?.aborted, false);
+    requestDeadline.abort(new DOMException("Deadline reached", "TimeoutError"));
+    assert.equal(await untilAborted(signal, () => providerAborted.promise), true);
+    await receive({ id: "while-cancelling" });
+    assert.match(replies.find(({ target }) => target === "while-cancelling")?.options.content ?? "", /稍后/);
+    cancellationDeadline.abort(new DOMException("Cancellation wait expired", "TimeoutError"));
+    await first;
+    assert.match(replies.find(({ target }) => target === "first")?.options.content ?? "", /未能及时/);
+    await receive({ id: "after-wait-limit" });
+    assert.match(replies.at(-1)?.options.content ?? "", /稍后/);
+    assert.equal(activity.length, 1);
+    assert.equal(faux.state.callCount, 1);
+
+    releaseProvider.resolve();
+    await durableIdle.promise;
+    await receive({ id: "after-idle" });
+    assert.equal(replies.at(-1)?.options.content, "Next answer");
+    assert.equal(faux.state.callCount, 2);
+  } finally {
+    releaseProvider.resolve();
+    await agent.close();
+  }
+});
+
 test("sends long answers in order, replying to the preceding part to retain the chain", async () => {
   const answer = "long reply ".repeat(430);
   const { receive, replies } = harness({ ask: async () => answer });
@@ -210,6 +289,23 @@ test("typing refreshes every eight seconds and stops after the answer", async ({
   await active;
   mock.timers.tick(8_000);
   assert.equal(typings.length, 2);
+});
+
+test("shutdown immediately stops typing and releases a handler waiting for Discord to send", { timeout: 2000 }, async ({ mock }) => {
+  mock.timers.enable({ apis: ["setInterval"] });
+  const shutdown = new AbortController();
+  const sending = Promise.withResolvers<void>();
+  const { receive, typings } = harness({ shutdown: shutdown.signal });
+  const active = receive({}, undefined, () => {
+    sending.resolve();
+    return new Promise(() => {});
+  });
+  await sending.promise;
+  assert.deepEqual(typings, ["channel"]);
+  shutdown.abort();
+  mock.timers.tick(8_000);
+  assert.equal(typings.length, 1);
+  await active;
 });
 
 test("an unavailable snapshot and a model error send fallback replies", async () => {
@@ -245,6 +341,80 @@ test("shutdown aborts active model requests and suppresses new replies", async (
   assert.deepEqual(replies, []);
 });
 
+test("uses gateway reply history and sends safe usage, busy, and error payloads over Discord REST", { timeout: 2000 }, async ({ mock, signal }) => {
+  const client = new Client({ intents: [] });
+  const guildId = "123456789012345678";
+  const channelId = "123456789012345679";
+  const bot = { id: "123456789012345680", username: "Bot", bot: true };
+  const person = { id: "123456789012345681", username: "Person" };
+  client.user = Reflect.construct(ClientUser, [client, bot]);
+  const guild: Guild = Reflect.construct(Guild, [client, { id: guildId, unavailable: true }]);
+  client.guilds.cache.set(guild.id, guild);
+  const channel: TextChannel = Reflect.construct(TextChannel, [guild, { id: channelId, type: ChannelType.GuildText }, client]);
+  client.channels.cache.set(channel.id, channel);
+  const baseMessage = { channel_id: channelId, guild_id: guildId, author: person, type: MessageType.Default };
+  const cachedAnswer = { ...baseMessage, id: "123456789012345682", content: "Cached answer", author: bot };
+  const usageId = "123456789012345683";
+  const replyId = "123456789012345684";
+  const busyId = "123456789012345685";
+  const posted: RESTPostAPIChannelMessageJSONBody[] = [];
+  const busySent = Promise.withResolvers<true>();
+  const get = mock.method(client.rest, "get", async () => { throw new Error("unexpected REST lookup"); });
+  mock.method(client.rest, "post", async (route: string, data?: RequestData) => {
+    if (route === Routes.channelTyping(channelId)) return;
+    assert.equal(route, Routes.channelMessages(channelId));
+    const body = data?.body as RESTPostAPIChannelMessageJSONBody;
+    posted.push(body);
+    if (body.message_reference?.message_id === busyId) busySent.resolve(true);
+    return { ...cachedAnswer, id: String(123456789012345690n + BigInt(posted.length)) };
+  });
+  function receive(data: Record<string, unknown>) {
+    client.emit(Events.MessageCreate, Reflect.construct(Message, [client, { ...baseMessage, ...data }]));
+  }
+
+  const modelError = new Error("model failed");
+  const errors: unknown[] = [];
+  const asked = Promise.withResolvers<true>();
+  const answer = Promise.withResolvers<string>();
+  const finish = listenForQuestions(client, {
+    guildId,
+    subscriptions: new Map([[channelId, { repos: ["owner/repo"], askScope: "scope" }]]),
+    shutdown: new AbortController().signal,
+    fetchActivity: async () => snapshot,
+    ask: async ({ replyHistory }) => {
+      assert.deepEqual(replyHistory, [{ authorType: "bot", authorId: bot.id, messageId: cachedAnswer.id, content: "Cached answer" }]);
+      asked.resolve(true);
+      return answer.promise;
+    },
+    onError: (error) => { errors.push(error); },
+  });
+  try {
+    receive({ id: usageId, content: `<@${bot.id}>` });
+    await finish();
+    receive({
+      id: replyId, content: "More?", type: MessageType.Reply,
+      message_reference: { guild_id: guildId, channel_id: channelId, message_id: cachedAnswer.id },
+      referenced_message: cachedAnswer,
+    });
+    assert.equal(await untilAborted(signal, () => asked.promise), true);
+    receive({ id: busyId, content: `<@${bot.id}> While waiting` });
+    assert.equal(await untilAborted(signal, () => busySent.promise), true);
+    answer.reject(modelError);
+    await finish();
+
+    assert.equal(get.mock.callCount(), 0);
+    assert.deepEqual(errors, [modelError]);
+    assert.deepEqual(posted.map(({ message_reference, allowed_mentions }) => [message_reference, allowed_mentions]),
+      [usageId, busyId, replyId].map((message_id) => [{ message_id, fail_if_not_exists: false }, { parse: [], replied_user: false }]));
+    assert.match(posted[0].content ?? "", /写上你的问题/);
+    assert.match(posted[1].content ?? "", /稍后/);
+    assert.match(posted[2].content ?? "", /暂时无法生成回答/);
+  } finally {
+    answer.resolve("Done");
+    await client.destroy();
+  }
+});
+
 test("legacy cleanup removes only the guild chat input /ask and is idempotent", async () => {
   const deleted: string[] = [];
   const existing = new Map([
@@ -252,10 +422,32 @@ test("legacy cleanup removes only the guild chat input /ask and is idempotent", 
     ["other", { name: "help", type: ApplicationCommandType.ChatInput, delete: async () => assert.fail("help must remain") }],
     ["context", { name: "ask", type: ApplicationCommandType.Message, delete: async () => assert.fail("context command must remain") }],
   ]);
-  const commands = { fetch: async () => existing };
-  await removeLegacyAskCommand(commands);
-  await removeLegacyAskCommand(commands);
+  const onError = (error: unknown) => assert.fail(String(error));
+  const fetchCommands = async () => existing;
+  await removeLegacyAskCommand(fetchCommands, onError);
+  await removeLegacyAskCommand(fetchCommands, onError);
   assert.deepEqual(deleted, ["legacy"]);
   assert.deepEqual([...existing.keys()], ["other", "context"]);
-  await removeLegacyAskCommand({ fetch: async () => new Map() });
+  await removeLegacyAskCommand(async () => new Map(), onError);
+});
+
+test("legacy cleanup logs fetch and delete failures without throwing", async () => {
+  const failures: unknown[] = [];
+  const onError = (error: unknown) => { failures.push(error); };
+  const fetchError = new Error("fetch failed");
+  const deleteError = new Error("delete failed");
+  await removeLegacyAskCommand(async () => { throw fetchError; }, onError);
+  await removeLegacyAskCommand(async () => new Map([
+    ["legacy", { name: "ask", type: ApplicationCommandType.ChatInput, delete: async () => { throw deleteError; } }],
+    ["other", { name: "help", type: ApplicationCommandType.ChatInput, delete: async () => assert.fail("help must remain") }],
+  ]), onError);
+  assert.deepEqual(failures, [fetchError, deleteError]);
+});
+
+test("derives a message SQLite path only once", () => {
+  assert.equal(messageStatePath("discord-ask.sqlite3"), "discord-ask.messages.sqlite3");
+  assert.equal(messageStatePath("/state/custom.messages.sqlite3"), "/state/custom.messages.sqlite3");
+  assert.equal(messageStatePath("/state/custom.sqlite3"), "/state/custom.messages.sqlite3");
+  assert.equal(messageStatePath("/state/custom"), "/state/custom.messages.sqlite3");
+  assert.equal(messageStatePath("/state/custom.db"), "/state/custom.db.messages.sqlite3");
 });

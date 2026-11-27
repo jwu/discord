@@ -38,7 +38,7 @@ npm start -- ./settings.test.json
 | `POLL_INTERVAL_SECONDS` | 两轮播报轮询之间的等待间隔，默认 300 秒，最小 60 秒。 |
 | `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报允许的事件时长上限，单位为分钟，默认 60。 |
 | `STATE_PATH` | 播报 SQLite 的基础路径，默认 `github-discord.sqlite3`。每个频道的文件名会加入频道 ID。 |
-| `DISCORD_ASK_STATE_PATH` | Pi Durable 的 SQLite 基础路径，默认 `discord-ask.sqlite3`。运行时以 `.messages.sqlite3` 替换末尾的 `.sqlite3`，或直接附加该后缀。 |
+| `DISCORD_ASK_STATE_PATH` | Pi Durable 的 SQLite 路径，默认配置值 `discord-ask.sqlite3`。已有 `.messages.sqlite3` 后缀时直接使用，末尾是 `.sqlite3` 时替换为 `.messages.sqlite3`，其余路径追加 `.messages.sqlite3`。 |
 | `DISCORD_MODEL_PROVIDER` | `openai` 或 `magpie`，默认 `openai`。 |
 | `DISCORD_ASK_MODEL` | 播报和问答共用的模型 ID。OpenAI 默认 `gpt-5-mini`，Magpie 默认 `group/workhorse`。 |
 | `MAGPIE_BASE_URL` | Magpie 的 Chat Completions API 地址，默认 `http://127.0.0.1:3425/v1`。 |
@@ -51,7 +51,7 @@ npm start -- ./settings.test.json
 
 在 `settings.json` 的 `DISCORD_CHANNEL_REPOS` 中，键是同一服务器内的 Discord 频道 ID。值可以是 `owner/repo` 数组，也可以是带 `repos` 和 `events` 的订阅对象。正式部署由 Quadlet 只读挂载对应的 `settings.json`。
 
-同一个仓库可以出现在多个频道的订阅中。Bot 每轮只拉取该仓库一次，各频道独立判断哪些事件需要播报。频道首次订阅仓库时先建立基线。问答只在已订阅的频道及其下属线程触发。线程沿用父频道的仓库订阅，回答发送到提问所在的频道或线程。
+同一个仓库可以出现在多个频道的订阅中。Bot 每轮只拉取该仓库一次，各频道独立判断哪些事件需要播报。频道首次订阅仓库时先建立基线。问答只在已订阅的频道及其下属线程触发。线程沿用父频道的仓库订阅，回答发送到提问所在的频道或线程。Forum 和 Media 父频道无法订阅，因此它们下属的帖子线程也不在问答范围内。
 
 每个频道使用独立的播报 SQLite 文件。例如，`STATE_PATH` 是 `github-discord.sqlite3` 时，频道 `123456789012345680` 使用 `github-discord.123456789012345680.sqlite3`。迁移旧部署时，把已有播报库备份到原频道对应的文件名，以沿用已见事件和待发队列。[迁移步骤](docs/container-deployment.md#迁移已有播报库)
 
@@ -98,7 +98,7 @@ npm start -- ./settings.test.json
 
 ## 状态与重启
 
-升级后，Pi Durable 默认使用 `discord-ask.messages.sqlite3`。旧会话库保存在原路径，续聊从 Discord 回复链获取上下文。每份状态只由一个 Bot 实例写入。
+升级后，Pi Durable 默认使用 `discord-ask.messages.sqlite3`，启动日志会显示实际路径。`/state/custom` 和 `/state/custom.sqlite3` 都会解析到 `/state/custom.messages.sqlite3`，请为不同实例选择不同的派生路径。把新库纳入备份和监控，旧会话库保存在原路径以备回滚。续聊从 Discord 回复链获取上下文。每份状态只由一个 Bot 实例写入。
 
 待播报事件和生成后的摘要都会落盘。发送失败后会重试已保存的摘要，并复用 Discord 消息 nonce。Discord 只在有限时间内按 nonce 去重。如果 Discord 已接受消息，但进程在确认成功前中断且超出该窗口后才重试，可能出现重复播报。Pi Durable 按消息 ID 对同一提问去重。重启时尚未发送的 Discord 问答回复不会自动补发。
 

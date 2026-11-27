@@ -2,7 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
-import { listenForQuestions, removeLegacyAskCommand } from "./discord_mention.ts";
+import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
@@ -38,12 +38,9 @@ async function main() {
   }
   const githubToken = env.GITHUB_TOKEN?.trim();
   const { models, model } = await configureBotModels(env);
-  const statePath = env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3";
-  const agent = await openProjectAgent({
-    models,
-    model,
-    statePath: statePath === ":memory:" ? statePath : statePath.replace(/(?:\.sqlite3)?$/, ".messages.sqlite3"),
-  });
+  const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
+  const agent = await openProjectAgent({ models, model, statePath });
+  console.log(`Pi Durable SQLite 路径为 ${statePath}`);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
     allowedMentions: { parse: [] },
@@ -80,9 +77,10 @@ async function main() {
         return { channel, subscription };
       }));
       if (shutdown.signal.aborted) return;
-      void ready.guilds.fetch(guildId).then(({ commands }) => removeLegacyAskCommand(commands)).catch((error: unknown) => {
-        console.error(`清理旧 /ask 命令失败 (${errorName(error)})`);
-      });
+      void removeLegacyAskCommand(
+        async () => (await ready.guilds.fetch(guildId)).commands.fetch(),
+        (error) => console.error(`清理旧 /ask 命令失败 (${errorName(error)})`),
+      );
       pollTask = pollActivity(channels).catch((error: unknown) => {
         console.error(`播报循环退出 (${errorName(error)})`);
         process.exitCode = 1;

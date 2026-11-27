@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import { AssistantEntry, createRegistry, defineDoc, Harness, type ConversationId, type ModelRef } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, defineDoc, defineDocFamily, Harness, type Conversation, type ConversationId, type ModelRef } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 
@@ -33,7 +33,14 @@ type AgentRequest = { requestId: string; signal: AbortSignal };
 export type ReplyHistoryEntry = { authorType: "user" | "bot"; authorId: string; messageId: string; content: string };
 type AskInput = { question: string; githubSnapshot: ProjectSnapshot; replyHistory: ReplyHistoryEntry[] };
 type AnnouncementInput = { repository: string; newEvents: ProjectEvent[] };
-type AskRequest = AgentRequest & { sessionKey: string; question: string; snapshot: ProjectSnapshot; replyHistory: ReplyHistoryEntry[] };
+type AskRequest = AgentRequest & {
+  sessionKey: string;
+  question: string;
+  snapshot: ProjectSnapshot;
+  replyHistory: ReplyHistoryEntry[];
+  // Lets the caller report the deadline before the conversation confirms it is idle.
+  onCancellation?(stopped: Promise<void>): void;
+};
 export type SummarizeRequest = AgentRequest & {
   repo: string;
   events: ProjectEvent[];
@@ -62,7 +69,7 @@ const announcementInstructions = [
   "Report a merge only when the event explicitly confirms it. Keep the announcement under 1500 characters.",
 ].join(" ");
 
-const Conversations = defineDoc<Record<string, ConversationId>>({
+const LegacyConversations = defineDoc<Record<string, ConversationId>>({
   kind: "discord.ask-conversations",
   version: 1,
   scope: "conversation",
@@ -72,48 +79,69 @@ const Conversations = defineDoc<Record<string, ConversationId>>({
   checkpointWhen: () => false,
 });
 
+const SessionConversation = defineDocFamily<{ id: ConversationId | null }, null>({
+  kind: "discord.session-conversation",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ id: null }),
+  checkpointWhen: () => true,
+});
+
 export async function openProjectAgent({ statePath, models, model }: AgentOptions) {
   const storage = await openNodeSqliteStorage(statePath);
   const harness = await Harness.open(storage, { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
   const root = await harness.root(BACKGROUND_CONTEXT);
+  const legacyConversations = await harness.snapshot(LegacyConversations, root.id, BACKGROUND_CONTEXT);
   harness.resume();
 
   async function run({ sessionKey, requestId, input, signal, instructions }: AgentRequest & {
     sessionKey: string;
     input: AskInput | AnnouncementInput;
     instructions: string;
-  }) {
+  }, onAbort?: (conversation: Conversation) => Promise<void>) {
     const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
     const id = await root.commit(async (tx) => {
-      const conversations = await tx.doc(Conversations, root.id);
-      if (Object.hasOwn(conversations, sessionKey)) return conversations[sessionKey];
-      const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
-      conversations[sessionKey] = conversation.id;
-      return conversation.id;
+      const session = await tx.doc(SessionConversation, sessionKey, null);
+      if (session.id) return session.id;
+      session.id = legacyConversations && Object.hasOwn(legacyConversations, sessionKey)
+        ? legacyConversations[sessionKey]
+        : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+      return session.id;
     }, context);
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("找不到对应的 Pi Durable 会话");
-    await conversation.configure({ model, instructions, tools: [] }, context);
-    const submission = await conversation.submit({
-      type: "input",
-      requestId,
-      whenBusy: "reject",
-      content: JSON.stringify(input),
-    }, context);
-    const result = await submission.wait(context);
-    if (result.status !== "done" || result.type !== "input") return null;
-    const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, result.answer), context);
-    const message = entry?.model?.[0];
-    if (message?.role !== "assistant") return null;
-    return message.content.filter((part) => part.type === "text")
-      .map((part) => part.text).join("\n").trim() || null;
+    try {
+      await conversation.configure({ model, instructions, tools: [] }, context);
+      const submission = await conversation.submit({
+        type: "input",
+        requestId,
+        whenBusy: "reject",
+        content: JSON.stringify(input),
+      }, context);
+      const result = await submission.wait(context);
+      signal.throwIfAborted();
+      if (result.status !== "done" || result.type !== "input") return null;
+      const entry = await conversation.commit((tx) => tx.entry(AssistantEntry, result.answer), context);
+      const message = entry?.model?.[0];
+      if (message?.role !== "assistant") return null;
+      return message.content.filter((part) => part.type === "text")
+        .map((part) => part.text).join("\n").trim() || null;
+    } catch (error) {
+      if (signal.aborted) await onAbort?.(conversation);
+      throw error;
+    }
   }
 
   return {
-    ask: ({ question, snapshot, replyHistory, ...request }: AskRequest) => run({
+    ask: ({ question, snapshot, replyHistory, onCancellation, ...request }: AskRequest) => run({
       ...request,
       input: { question, githubSnapshot: snapshot, replyHistory },
       instructions: answerInstructions,
+    }, async (conversation) => {
+      const stopped = conversation.abort(BACKGROUND_CONTEXT);
+      if (onCancellation) onCancellation(stopped);
+      else await stopped;
     }),
     summarize: ({ repo, events, announcementTypes, requestId, signal }: SummarizeRequest) => run({
       sessionKey: announcementTypes ? `announce:${repo}:${[...announcementTypes].sort().join(",")}` : `announce:${repo}`,

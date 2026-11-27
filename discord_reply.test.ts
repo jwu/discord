@@ -137,6 +137,22 @@ test("closes and reopens a code fence with its language when a long line is spli
   assert.equal(parts.map((part) => part.slice(open.length, -close.length)).join(""), code);
 });
 
+test("closes the final part of a split code block with no original closing fence", () => {
+  const code = "x".repeat(4200);
+  const open = "```ts\n";
+  const close = "\n```";
+  const parts = splitDiscordReply(open + code);
+  assert.equal(parts.length, 3);
+  assert.ok(parts.every((part) => part.startsWith(open) && part.endsWith(close) && part.length <= 1900));
+  assert.equal(parts.map((part) => part.slice(open.length, -close.length)).join(""), code);
+});
+
+test("keeps the original closing fence in the first part when it fits", () => {
+  const code = `\`\`\`ts\n${"x".repeat(1890)}\`\`\`\n`;
+  const prose = "y".repeat(200);
+  assert.deepEqual(splitDiscordReply(code + prose), [code, prose]);
+});
+
 test("keeps an inline fence marker intact when it falls on a split boundary", () => {
   const prose = "a".repeat(1895);
   const code = `\`\`\`ts\n${"x".repeat(1800)}\`\`\``;

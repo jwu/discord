@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
+import { createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
 import { fetchProjectActivity, openProjectAgent, type ProjectSnapshot } from "./project_agent.ts";
@@ -88,6 +91,61 @@ test("message requests deduplicate across restart and keep messages and users se
       }), "isolated answer");
       assert.equal(await agent.ask({ ...request, sessionKey: "guild:channel:other-user:scope:message-1" }), "isolated answer");
     });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("stores independent keyed session documents and reuses an existing root mapping", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-session-index-"));
+  const statePath = join(directory, "agent.sqlite3");
+  const legacySession = "guild:channel:user:scope:legacy";
+  const newSession = "guild:channel:user:scope:new";
+  const legacyIndex = defineDoc<Record<string, ConversationId>>({
+    kind: "discord.ask-conversations", version: 1, scope: "conversation", history: "latest", fork: "initial",
+    initial: () => ({}), checkpointWhen: () => false,
+  });
+  try {
+    const storage = await openNodeSqliteStorage(statePath);
+    const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
+    let previousId: ConversationId;
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      previousId = await root.commit(async (tx) => {
+        const index = await tx.doc(legacyIndex, root.id);
+        const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        index[legacySession] = id;
+        return id;
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+
+    await withAgent(statePath, [fauxAssistantMessage("Existing"), fauxAssistantMessage("New")], async (agent) => {
+      const request = {
+        question: "What changed?",
+        snapshot: { fetchedAt, repositories: [{ repo: "owner/project", events: [] }] },
+        replyHistory: [],
+        signal: AbortSignal.timeout(10_000),
+      };
+      assert.equal(await agent.ask({ ...request, sessionKey: legacySession, requestId: "legacy" }), "Existing");
+      assert.equal(await agent.ask({ ...request, sessionKey: newSession, requestId: "new" }), "New");
+    });
+
+    const db = new DatabaseSync(statePath, { readOnly: true });
+    try {
+      const rows = db.prepare(`
+        SELECT json_extract(documents.key_value, '$') AS key, document_revisions.content AS content
+        FROM documents JOIN document_revisions ON documents.id = document_revisions.document_id
+        WHERE documents.kind = ? AND documents.family = 1
+        ORDER BY documents.key_value
+      `).all(JSON.stringify("discord.session-conversation"));
+      assert.deepEqual(rows.map(({ key }) => key), [legacySession, newSession]);
+      assert.deepEqual(JSON.parse(String(rows[0].content)), { id: previousId });
+      assert.notEqual(JSON.parse(String(rows[1].content)).id, previousId);
+    } finally {
+      db.close();
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

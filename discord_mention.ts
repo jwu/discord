@@ -1,6 +1,7 @@
+import { addAbortListener } from "node:events";
 import { ConversationBusy } from "@earendil-works/pi-durable";
 import { ApplicationCommandType, Constants, Events, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
-import { fetchReply, isBotReplyTarget, readReplyHistory, sendDiscordReply, stripBotMention, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
+import { fetchReply, isBotReplyTarget, readReplyHistory, replyTargetId, sendDiscordReply, stripBotMention, untilAborted, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
 import type { openProjectAgent, ProjectSnapshot } from "./project_agent.ts";
 import type { ProjectChannel } from "./project_channels.ts";
 
@@ -25,65 +26,85 @@ export function createMentionHandler(
     const subscription = subscriptionId && subscriptions.get(subscriptionId);
     if (!subscription) return;
 
-    const pendingKey = `${message.channelId}:${message.author.id}`;
-    // A reply lookup can finish after an active answer clears the pending key.
-    const wasPending = pending.has(pendingKey);
     const text = stripBotMention(message.content, botId);
-    const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
-    const historyDeadline = AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
-    let firstReply: ReplyMessage | undefined;
-    if (text === message.content) {
-      firstReply = await fetchReply(message, fetchMessage, historyDeadline, new Set([message.id]));
-      if (!firstReply || !isBotReplyTarget(firstReply, botId) || shutdown.aborted) return;
-    }
+    const mentioned = text !== message.content;
+    if (!mentioned && !replyTargetId(message)) return;
 
-    const question = text.trim();
-    if (!question) {
-      await sendDiscordReply(channel.sendPart, "请 @ Bot 或回复 Bot 的消息，并写上你的问题。", shutdown);
-      return;
-    }
-    if (wasPending || pending.has(pendingKey)) {
-      await sendDiscordReply(channel.sendPart, "上一条问题还在处理中，请稍后再问。", shutdown);
-      return;
-    }
-    pending.add(pendingKey);
-    const sendTyping = async () => {
-      try {
-        await channel.sendTyping();
-      } catch {
-        // Typing is optional and can fail independently of the answer.
-      }
-    };
-    const typing = setInterval(() => void sendTyping(), 8_000);
-    typing.unref();
-    void sendTyping();
+    const pendingKey = `${message.channelId}:${message.author.id}`;
+    const ownsPending = !pending.has(pendingKey);
+    if (ownsPending) pending.add(pendingKey);
+    let cancellation: Promise<void> | undefined;
     try {
-      let answer: string;
-      try {
-        const [snapshot, replyHistory] = await Promise.all([
-          fetchActivity(subscription.repos, deadline, 30),
-          readReplyHistory(message, botId, fetchMessage, historyDeadline, firstReply),
-        ]);
-        deadline.throwIfAborted();
-        if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
-          answer = "暂时无法获取 GitHub 项目动态，请稍后再试。";
-        } else {
-          const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
-          answer = await ask({ sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline })
-            || "暂时无法生成回答，请稍后再试。";
-        }
-      } catch (error) {
-        if (deadline.aborted || error instanceof ConversationBusy) {
-          answer = "这次未能及时取得回答。如果 Agent 仍在处理，请稍后再试。";
-        } else {
-          onError(error);
-          answer = "暂时无法生成回答，请稍后再试。";
-        }
+      const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
+      const historyDeadline = AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
+      let firstReply: ReplyMessage | undefined;
+      if (!mentioned) {
+        firstReply = await fetchReply(message, fetchMessage, historyDeadline, new Set([message.id]));
+        if (!firstReply || !isBotReplyTarget(firstReply, botId) || shutdown.aborted) return;
       }
-      await sendDiscordReply(channel.sendPart, answer, shutdown);
+
+      const question = text.trim();
+      if (!question) {
+        await sendDiscordReply(channel.sendPart, "请 @ Bot 或回复 Bot 的消息，并写上你的问题。", shutdown);
+        return;
+      }
+      if (!ownsPending) {
+        await sendDiscordReply(channel.sendPart, "上一条问题还在处理中，请稍后再问。", shutdown);
+        return;
+      }
+
+      const sendTyping = async () => {
+        try {
+          await channel.sendTyping();
+        } catch {
+          // Typing is optional and can fail independently of the answer.
+        }
+      };
+      const typing = setInterval(() => void sendTyping(), 8_000);
+      typing.unref();
+      const stopTyping = addAbortListener(deadline, () => clearInterval(typing));
+      void sendTyping();
+      try {
+        let answer: string;
+        try {
+          const [snapshot, replyHistory] = await Promise.all([
+            fetchActivity(subscription.repos, deadline, 30),
+            readReplyHistory(message, botId, fetchMessage, historyDeadline, firstReply),
+          ]);
+          deadline.throwIfAborted();
+          if (snapshot.repositories.every((repo) => "unavailable" in repo)) {
+            answer = "暂时无法获取 GitHub 项目动态，请稍后再试。";
+          } else {
+            const sessionKey = `${guildId}:${pendingKey}:${subscription.askScope}:${message.id}`;
+            answer = await ask({
+              sessionKey, requestId: message.id, question, snapshot, replyHistory, signal: deadline,
+              onCancellation: (stopped) => {
+                // Keep the key occupied until Durable confirms the conversation is idle.
+                const confirmed = stopped.then(() => { pending.delete(pendingKey); }, onError);
+                const waitDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(10_000)]);
+                cancellation = untilAborted(waitDeadline, () => confirmed);
+              },
+            }) || "暂时无法生成回答，请稍后再试。";
+          }
+        } catch (error) {
+          if (deadline.aborted || error instanceof ConversationBusy) {
+            answer = "这次未能及时取得回答。如果 Agent 仍在处理，请稍后再试。";
+          } else {
+            onError(error);
+            answer = "暂时无法生成回答，请稍后再试。";
+          }
+        }
+        await sendDiscordReply(channel.sendPart, answer, shutdown);
+      } finally {
+        stopTyping[Symbol.dispose]();
+        clearInterval(typing);
+      }
     } finally {
-      clearInterval(typing);
-      pending.delete(pendingKey);
+      if (ownsPending) {
+        const stopped = cancellation;
+        if (stopped) await stopped;
+        else pending.delete(pendingKey);
+      }
     }
   };
 }
@@ -92,6 +113,9 @@ export function listenForQuestions(client: Client, options: MentionOptions) {
   const handle = createMentionHandler({
     ...options,
     fetchMessage: async (channelId, messageId, signal) => {
+      const channel = client.channels.cache.get(channelId);
+      const cached = channel?.isTextBased() ? channel.messages.cache.get(messageId) : undefined;
+      if (cached && !cached.partial) return cached;
       const message = await client.rest.get(Routes.channelMessage(channelId, messageId), { signal }) as RESTGetAPIChannelMessageResult;
       const reference = message.message_reference;
       return {
@@ -131,9 +155,24 @@ export function listenForQuestions(client: Client, options: MentionOptions) {
 
 type LegacyCommand = { name: string; type: ApplicationCommandType; delete(): Promise<unknown> };
 
-export async function removeLegacyAskCommand(commands: { fetch(): Promise<ReadonlyMap<string, LegacyCommand>> }) {
-  const existing = await commands.fetch();
-  for (const command of existing.values()) {
-    if (command.name === "ask" && command.type === ApplicationCommandType.ChatInput) await command.delete();
+export async function removeLegacyAskCommand(
+  fetchCommands: () => Promise<ReadonlyMap<string, LegacyCommand>>,
+  onError: (error: unknown) => void,
+) {
+  try {
+    const existing = await fetchCommands();
+    for (const command of existing.values()) {
+      if (command.name === "ask" && command.type === ApplicationCommandType.ChatInput) await command.delete();
+    }
+  } catch (error) {
+    onError(error);
   }
+}
+
+export function messageStatePath(path: string) {
+  const sqliteSuffix = ".sqlite3";
+  const messagesSuffix = `.messages${sqliteSuffix}`;
+  if (path.endsWith(messagesSuffix)) return path;
+  const base = path.endsWith(sqliteSuffix) ? path.slice(0, -sqliteSuffix.length) : path;
+  return `${base}${messagesSuffix}`;
 }
