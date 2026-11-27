@@ -111,7 +111,11 @@ npm start -- ./settings.test.json
 
 入队时以 GitHub 事件的 `created_at` 判断时效。超过 `ANNOUNCEMENT_MAX_AGE_MINUTES` 或缺少有效时间的事件只记为已见。从未尝试发送或明确未送达的即时批次每轮重新检查时效，有剩余事件时按需重新生成摘要。定时汇总的事件只在入队时检查时效。事件类型切换即时和汇总后，待发事件各自沿用入队时的模式，已有汇总窗口保留原到期时间，新事件按切换后的模式入队。较短的时效会略过更多延迟到达的 GitHub 事件。 [GitHub Events API](https://docs.github.com/en/rest/activity/events#list-repository-events)
 
-每个即时播报批次和定时汇总窗口都从空模型上下文开始。即时键是 `announce:batch:<批次 ID>:<attempt>`，批次 ID 已包含频道。汇总键是 `digest:<频道 ID>:<窗口批次 ID>:<attempt>`，窗口批次 ID 随窗口的事件集合变化。同一批次的生成结果未知时，Bot 用原会话和 request ID 恢复同一笔 Durable 提交。仅在该次生成已结算但没有可用摘要时，Bot 才递增 `attempt` 并开新会话。如果进程在模型结果提交前中断，Pi Durable 恢复同一笔提交时可能再次调用该模型。
+每个即时播报批次和定时汇总窗口都从空模型上下文开始。即时键是 `announce:batch:<批次 ID>:<attempt>`，批次 ID 的计算包含频道。汇总键是 `digest:<频道 ID>:<窗口批次 ID>:<attempt>`，窗口批次 ID 随窗口的事件集合变化。
+
+Bot 在提交生成请求前记录开始时间，正文保存或该次生成结算时清除。等待超时、断连或重启后，Bot 用原会话和 request ID 续等，同一批的事件保留到结果确定。若这时按时效或订阅裁剪了部分事件，Bot 丢弃原正文，用新批次 ID 生成剩余事件的摘要。裁剪后没有剩余事件时直接删除批次。事件集完整但生成失败或没有可用正文时，Bot 递增 `attempt` 并开新会话。到达 30 分钟上限后，后续轮询会先请求中止原会话，确认空闲后记录警告，再按同一规则处理。中止失败时保留批次，在下一轮再试。存在待恢复的生成时，每轮完成后至多等待 60 秒安排下一轮。
+
+首次切换到一次性会话时，旧播报库没有记录模型提交时间，升级后的开始时间字段为空。旧会话已生成但尚未保存的摘要，需要在对应批次仍有效时在新会话生成一次。30 分钟从升级后首次记录生成开始时计算。旧正文只有写进播报库后才会进入发送流程，已保存且事件集相同的摘要继续使用原文和原 nonce。对于新会话，若进程在模型结果提交前中断，Pi Durable 恢复同一笔提交时可能重新调用同一个模型。
 
 ## 测试环境联调
 
@@ -133,7 +137,14 @@ npm start -- ./settings.test.json
 
 每次播报生成尝试都会持久化一个会话和索引项。使用 Pi Durable 1.6.1 和模拟模型各生成 100 批时，8 条事件的即时批次约增加 10 KiB，50 条事件的汇总批次约增加 25 KiB。每千批约为 10 到 25 MiB，实际增长随事件字段、摘要和额外生成次数变化。旧的长期播报会话也会保存在库里。Pi Durable 1.6.1 缺少逐会话删除或归档的公开接口，因此整库保留。
 
-需要释放在线空间时，可在确认没有待恢复的生成请求后正常停机，备份并归档整个 `*.messages.sqlite3` 数据库及仍在的 WAL 和 SHM 配套文件，然后启动以创建新库。归档包含当时的问答和播报会话及去重记录，新库从空记录开始。各频道的播报 SQLite 库继续保存已见事件、待发队列和已生成的摘要。
+需要释放在线空间时，可正常停机后归档整个 Durable 库。用启动日志里的 `Pi Durable SQLite 路径为` 找到实际库文件。在默认容器部署中，容器的 `/state/` 对应宿主机的 `~/.local/share/discord-bot/`。停机后逐一检查所有频道的播报 SQLite 库，用只读连接执行以下查询。它检查的是已开始且正文尚未保存的模型生成。Discord 消息的发送状态由 `nonce` 单独记录，已保存的正文还可以从频道播报库重试发送。
+
+```sql
+SELECT id FROM pending_announcements WHERE generation_started_at IS NOT NULL AND content IS NULL;
+SELECT id FROM digest_windows WHERE generation_started_at IS NOT NULL AND content IS NULL;
+```
+
+只有所有频道库的两条查询均成功且无结果，才可从在线路径移出 Durable 库及所有存在的配套文件，包括 `-wal`、`-shm` 和 `-journal`。备份并归档后重启，Bot 会创建新库，问答和播报的会话历史及 Durable 去重记录从空记录开始。各频道的播报 SQLite 库继续保存已见事件、待发队列和已生成的摘要。
 
 用 `npm run typecheck` 运行严格类型检查。用 `npm test` 离线验证旧库兼容、播报补发、频道订阅与轮询调度、汇总窗口与会话隔离、问答持久化。
 

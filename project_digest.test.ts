@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { migrateFeed } from "./migrate_feed.ts";
 import type { ProjectEvent } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
@@ -554,6 +555,146 @@ test("a paused channel retains unsent digest windows until the subscription is r
   }
 });
 
+test("upgrading an e8fdacf feed and its migrated copy preserves send state, content, attempts and window deadlines", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-generation-migration-"));
+  const shared = join(directory, "feed.sqlite3");
+  const statePath = join(directory, `feed.${channelId}.sqlite3`);
+  const config = join(directory, "fake-config");
+  const oldNonce = "a".repeat(24);
+  const oldDigestNonce = "d".repeat(24);
+  const ids = ["a", "b", "c"].map((letter) => letter.repeat(64));
+  const immediateRows = [
+    { nonce: oldNonce, content: "immediate send unknown", sending: 1, attempt: 2 },
+    { nonce: null, content: "immediate saved", sending: 0, attempt: 3 },
+    { nonce: null, content: null, sending: 0, attempt: 4 },
+  ];
+  const digestRows = [
+    { nonce: oldDigestNonce, content: "digest send unknown", attempt: 5 },
+    { nonce: null, content: "digest saved", attempt: 6 },
+    { nonce: null, content: null, attempt: 7 },
+    { nonce: null, content: null, attempt: 0 },
+  ];
+  const event = (index: number) => githubEvent(repo, `push-${index}`, "PushEvent", start);
+  const digestNonce = (index: number) => createHash("sha256").update(JSON.stringify([channelId, "digest", "PushEvent", event(index).id]))
+    .digest("hex").slice(0, 24);
+  function storedRows(path: string, upgraded: boolean) {
+    using db = new DatabaseSync(path, { readOnly: true });
+    return ["pending_announcements", "digest_windows", "digest_events"].map((table) => {
+      const hasMarker = db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'generation_started_at'").get(table);
+      assert.equal(Boolean(hasMarker), upgraded && table !== "digest_events");
+      return db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map(({ generation_started_at, ...row }) => {
+        if (hasMarker) assert.equal(generation_started_at, null);
+        return row;
+      });
+    });
+  }
+
+  try {
+    {
+      using db = new DatabaseSync(shared);
+      // Schema as created by openProjectFeed at e8fdacf, before generation tracking.
+      db.exec(`
+        CREATE TABLE repositories (name TEXT PRIMARY KEY);
+        CREATE TABLE seen (id TEXT PRIMARY KEY);
+        CREATE TABLE pending_announcements (
+          id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, repo TEXT NOT NULL, events TEXT NOT NULL,
+          content TEXT, attempt INTEGER NOT NULL DEFAULT 0, sending INTEGER NOT NULL DEFAULT 0, nonce TEXT
+        );
+        CREATE TABLE digest_windows (
+          id INTEGER PRIMARY KEY, channel_id TEXT NOT NULL, event_type TEXT NOT NULL, due_at INTEGER NOT NULL,
+          sealed INTEGER NOT NULL DEFAULT 0, content TEXT, attempt INTEGER NOT NULL DEFAULT 0, nonce TEXT
+        );
+        CREATE INDEX digest_windows_by_channel ON digest_windows (channel_id, sealed, due_at);
+        CREATE UNIQUE INDEX open_digest_window ON digest_windows (channel_id, event_type) WHERE sealed = 0;
+        CREATE TABLE digest_events (
+          window_id INTEGER NOT NULL REFERENCES digest_windows(id) ON DELETE CASCADE, repo TEXT NOT NULL, event TEXT NOT NULL
+        );
+        CREATE INDEX digest_events_by_window ON digest_events (window_id);
+      `);
+      const insertPending = db.prepare("INSERT INTO pending_announcements VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      for (const [index, { nonce, content, attempt, sending }] of immediateRows.entries()) {
+        insertPending.run(ids[index], channelId, repo, JSON.stringify([event(index)]), content, attempt, sending, nonce);
+      }
+      const insertWindow = db.prepare("INSERT INTO digest_windows VALUES (?, ?, 'PushEvent', ?, ?, ?, ?, ?)");
+      const insertEvent = db.prepare("INSERT INTO digest_events VALUES (?, ?, ?)");
+      for (const [index, { nonce, content, attempt }] of digestRows.entries()) {
+        const sealed = index < 3;
+        insertWindow.run(index + 1, channelId, sealed ? start - index * 60_000 : start + 600_000, Number(sealed), content, attempt, nonce);
+        insertEvent.run(index + 1, repo, JSON.stringify(event(index + 3)));
+      }
+    }
+    const original = storedRows(shared, false);
+    await writeFile(config, JSON.stringify({
+      DISCORD_BOT_TOKEN: "fake-token", DISCORD_GUILD_ID: "123456789012345679", DISCORD_MODEL_PROVIDER: "magpie",
+      DISCORD_CHANNEL_REPOS: { [channelId]: [repo] }, STATE_PATH: "/state/feed.sqlite3", DISCORD_ASK_STATE_PATH: "/state/ask.sqlite3",
+    }));
+    await migrateFeed(config, 0n, directory);
+    assert.deepEqual(storedRows(shared, false), original);
+    assert.deepEqual(storedRows(statePath, false), original);
+
+    let now = start;
+    const published: { content: string; nonce: string }[] = [];
+    function open(path: string) {
+      return openProjectFeed({
+        statePath: path, channelId, repos: [repo], now: () => now,
+        summarize: async ({ attempt }) => {
+          assert.equal(attempt, 4);
+          using db = new DatabaseSync(path, { readOnly: true });
+          const row = db.prepare("SELECT generation_started_at FROM pending_announcements WHERE id = ?").get(ids[2]);
+          assert.equal(row?.generation_started_at, now);
+          return "immediate regenerated";
+        },
+        summarizeDigest: async ({ attempt }) => {
+          assert.equal(attempt, 7);
+          using db = new DatabaseSync(path, { readOnly: true });
+          const row = db.prepare("SELECT generation_started_at FROM digest_windows WHERE id = 3").get();
+          assert.equal(row?.generation_started_at, now);
+          return "digest regenerated";
+        },
+        publish: async (message) => published.push(message),
+        onError: (source, reason) => assert.fail(`${source}: ${reason}`),
+      });
+    }
+    for (const path of [shared, statePath]) {
+      for (let reopen = 0; reopen < 2; reopen++) {
+        const feed = open(path);
+        try {
+          assert.equal(feed.hasUnconfirmedSends(), true);
+          assert.equal(feed.hasUnsettledGenerations(), false);
+          assert.deepEqual(storedRows(path, true), original);
+        } finally {
+          feed.close();
+        }
+      }
+    }
+
+    now += 60_000;
+    const feed = open(statePath);
+    try {
+      const signal = AbortSignal.timeout(10_000);
+      await feed.tick(snapshot(now, {}), signal);
+      await feed.tick(snapshot(now, {}), signal);
+      assert.equal(feed.hasUnconfirmedSends(), false);
+      assert.equal(feed.hasUnsettledGenerations(), false);
+      assert.deepEqual(published, [
+        { content: "immediate send unknown", nonce: oldNonce },
+        { content: "immediate saved", nonce: ids[1].slice(0, 24) },
+        { content: "immediate regenerated", nonce: ids[2].slice(0, 24) },
+        { content: "digest send unknown", nonce: oldDigestNonce },
+        { content: "digest saved", nonce: digestNonce(4) },
+        { content: "digest regenerated", nonce: digestNonce(5) },
+      ]);
+      const [pending, windows] = storedRows(statePath, true);
+      assert.equal(pending.length, 0);
+      assert.deepEqual(windows, [original[1][3]]);
+    } finally {
+      feed.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("migration preserves a saved legacy digest and its old nonce even with the channel paused", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-digest-migration-"));
   const statePath = join(directory, "feed.sqlite3");
@@ -584,6 +725,7 @@ test("migration preserves a saved legacy digest and its old nonce even with the 
     };
     openProjectFeed(options).close();
     const feed = openProjectFeed(options);
+    assert.equal(feed.hasUnsettledGenerations(), false);
     try {
       await feed.tick(snapshot(start, {}), signal);
       await feed.tick(snapshot(start, {}), signal);

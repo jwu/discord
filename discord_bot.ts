@@ -114,6 +114,7 @@ async function main() {
         maxEventAgeMinutes: announcementMaxAgeMinutes,
         summarize: agent.summarize,
         summarizeDigest: agent.summarizeDigest,
+        abortGeneration: agent.abortGeneration,
         publish: ({ content, nonce }, signal) => publishAnnouncement(channel.id, { content: discordText(content), nonce }, signal),
         onError: (source, reason) => console.error(`频道 ${channel.id} 的 ${source} 播报暂未完成 (${reason})`),
       }),

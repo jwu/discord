@@ -32,7 +32,14 @@ export type ProjectSnapshot = {
 
 type AgentOptions = { statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts };
 type AgentRequest = { requestId: string; signal: AbortSignal };
-type BatchRequest = AgentRequest & { batchId: string; attempt: number };
+type BatchAttempt = { batchId: string; attempt: number };
+type BatchRequest = AgentRequest & BatchAttempt;
+export type SummaryGeneration = BatchAttempt & ({ kind: "announce" } | { kind: "digest"; channelId: string });
+
+function generationSessionKey(generation: SummaryGeneration) {
+  const { batchId, attempt } = generation;
+  return generation.kind === "announce" ? `announce:batch:${batchId}:${attempt}` : `digest:${generation.channelId}:${batchId}:${attempt}`;
+}
 export type ReplyHistoryEntry = { authorType: "user" | "bot"; authorId: string; messageId: string; content: string };
 type AskInput = { question: string; githubSnapshot: ProjectSnapshot; replyHistory: ReplyHistoryEntry[] };
 type AnnouncementInput = { repository: string; newEvents: ProjectEvent[] };
@@ -195,7 +202,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
     }),
     summarize: ({ repo, events, batchId, attempt, ...request }: SummarizeRequest) => run({
       ...request,
-      sessionKey: `announce:batch:${batchId}:${attempt}`,
+      sessionKey: generationSessionKey({ kind: "announce", batchId, attempt }),
       input: { repository: repo, newEvents: events },
       purpose: "announce",
     }),
@@ -203,11 +210,20 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts }
       const input = digestInput(eventType, events);
       const content = await run({
         ...request,
-        sessionKey: `digest:${channelId}:${batchId}:${attempt}`,
+        sessionKey: generationSessionKey({ kind: "digest", channelId, batchId, attempt }),
         input,
         purpose: "digest",
       });
       return content ? digestMessage(content, input.omitted) : null;
+    },
+    async abortGeneration(generation: SummaryGeneration, signal: AbortSignal) {
+      const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+      const session = await harness.snapshot(SessionConversation, generationSessionKey(generation), context);
+      if (!session?.id) return; // The feed may have recorded its intent before the Durable submission.
+      const conversation = await harness.conversation(session.id, context);
+      if (!conversation) throw new Error("找不到待中止的 Pi Durable 会话");
+      await conversation.abort(context);
+      signal.throwIfAborted();
     },
     close: () => harness.close(BACKGROUND_CONTEXT),
   };
