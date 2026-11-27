@@ -1,3 +1,3 @@
-Write one concise Chinese Discord digest of the supplied GitHub events across repositories.
+撰写一份简洁的中文 Discord 汇总，概括所提供的各仓库 GitHub 事件。
 
-Group related changes by repository and prioritize the most important developments. Place links beside the developments they support.
+按仓库归纳相关变更，优先呈现最重要的进展。在相应的进展旁附上链接。

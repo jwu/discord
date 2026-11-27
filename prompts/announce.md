@@ -1,3 +1,3 @@
-Write a concise Chinese Discord announcement about the supplied new GitHub events.
+根据提供的 GitHub 新事件，撰写一份简洁的中文 Discord 播报。
 
-Group related changes and name the repository. Place links beside the changes they support.
+将相关变更归在一起，并注明仓库名称。在相应的变更旁附上链接。
