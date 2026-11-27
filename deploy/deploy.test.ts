@@ -383,7 +383,9 @@ test("the feed migration lists every channel-owned table in the production schem
   using db = new DatabaseSync(path, { readOnly: true });
   const tables = db.prepare(`
     SELECT s.name FROM sqlite_schema s WHERE s.type = 'table'
-    AND EXISTS (SELECT 1 FROM pragma_table_info(s.name) WHERE name = 'channel_id') ORDER BY s.name
+    AND EXISTS (
+      SELECT 1 FROM pragma_table_xinfo(s.name) WHERE name = 'channel_id' COLLATE NOCASE AND hidden IN (0, 2, 3)
+    ) ORDER BY s.name
   `).all();
   assert.deepEqual(tables.map(({ name }) => name), [...channelScopedFeedTables].sort());
 });
@@ -455,6 +457,41 @@ test("deployment rolls back before publishing any copy of an unregistered channe
   assert.equal(existsSync(join(env.releases, "active")), false);
   assert.deepEqual(readdirSync(directory).filter((name) => name.startsWith("github-discord")), ["github-discord.sqlite3"]);
   assert.deepEqual(readFileSync(source), original);
+});
+
+for (const storage of ["STORED", "VIRTUAL"] as const) {
+  test(`migration rejects an unregistered table with a ${storage} generated channel_id`, async (context) => {
+    const directory = tempDir(context);
+    const settings = join(directory, "fake-config");
+    const source = join(directory, "github-discord.sqlite3");
+    writeFileSync(settings, JSON.stringify(migrationSettings));
+    seedSharedFeed(source, "base");
+    {
+      using db = new DatabaseSync(source);
+      db.exec(`CREATE TABLE future_channel_queue (owner TEXT, channel_id TEXT GENERATED ALWAYS AS (owner) ${storage})`);
+      db.prepare("INSERT INTO future_channel_queue (owner) VALUES (?)").run(channelA);
+    }
+    await assert.rejects(migrateFeed(settings, 0n, directory), /未登记的频道归属表.*future_channel_queue/);
+    assert.deepEqual(readdirSync(directory).sort(), ["fake-config", "github-discord.sqlite3"]);
+  });
+}
+
+test("migration ignores a hidden FTS5 channel_id column", async (context) => {
+  const directory = tempDir(context);
+  const settings = join(directory, "fake-config");
+  const source = join(directory, "github-discord.sqlite3");
+  writeFileSync(settings, JSON.stringify(migrationSettings));
+  seedSharedFeed(source, "base");
+  {
+    using db = new DatabaseSync(source);
+    db.exec("CREATE VIRTUAL TABLE channel_id USING fts5(body); INSERT INTO channel_id (body) VALUES ('feed history')");
+    assert.equal(db.prepare("SELECT hidden FROM pragma_table_xinfo('channel_id') WHERE name = 'channel_id'").get()?.hidden, 1);
+  }
+  await migrateFeed(settings, 0n, directory);
+  for (const channel of [channelA, channelB]) {
+    using db = new DatabaseSync(join(directory, `github-discord.${channel}.sqlite3`), { readOnly: true });
+    assert.equal(db.prepare("SELECT body FROM channel_id WHERE channel_id MATCH 'history'").get()?.body, "feed history");
+  }
 });
 
 test("a staged copy with an unregistered channel table prevents all publication", async (context) => {

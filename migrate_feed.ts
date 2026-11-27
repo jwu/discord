@@ -59,9 +59,12 @@ function countDigests(db: DatabaseSync): DigestCounts {
 }
 
 function registeredChannelTables(db: DatabaseSync) {
+  // Include ordinary and generated columns while excluding virtual tables' hidden columns.
   const names = db.prepare(`
     SELECT s.name FROM main.sqlite_schema s WHERE s.type = 'table'
-    AND EXISTS (SELECT 1 FROM pragma_table_info(s.name, 'main') WHERE name = 'channel_id' COLLATE NOCASE)
+    AND EXISTS (
+      SELECT 1 FROM pragma_table_xinfo(s.name, 'main') WHERE name = 'channel_id' COLLATE NOCASE AND hidden IN (0, 2, 3)
+    )
     ORDER BY s.name
   `).all().map(({ name }) => String(name));
   const unregistered = names.filter((name) => !channelScopedFeedTables.some((table) => table === name.toLowerCase()));
