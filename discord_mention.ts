@@ -1,7 +1,7 @@
 import { addAbortListener } from "node:events";
 import { ConversationBusy } from "@earendil-works/pi-durable";
-import { ApplicationCommandType, Constants, Events, MessageReferenceType, MessageType, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
-import { feedbackAmendmentIntent, feedbackOmissionIntent, type createFeedbackReporter, type FeedbackDiagnostic } from "./bot_feedback.ts";
+import { ApplicationCommandType, ChannelType, Constants, Events, MessageReferenceType, MessageType, PermissionFlagsBits, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
+import { clarifyNewIssue, feedbackAmendmentIntent, feedbackNewIssueIntent, feedbackOmissionIntent, type createFeedbackReporter, type FeedbackDiagnostic } from "./bot_feedback.ts";
 import { feedbackMessage, fetchReply, isBotReplyTarget, readReplyHistory, replyTargetId, sendDiscordReply, stripBotMention, untilAborted, type FeedbackMessage, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
 import { feedbackReceipt, isReleaseBroadcast } from "./feedback_context.ts";
 import type { openProjectAgent, ProjectSnapshot } from "./project_agent.ts";
@@ -16,6 +16,7 @@ type QuestionChannel = {
   name?: string;
   threadParentId?: string | null;
   threadParentName?: string;
+  privateSource?: boolean;
   sendTyping(): Promise<unknown>;
   sendPart: SendReplyPart;
 };
@@ -88,23 +89,22 @@ export function createMentionHandler(
     const question = text.trim();
     const reportFeedback: FeedbackDiagnostic | undefined = onFeedbackDiagnostic && ((...details) => onFeedbackDiagnostic(message.id, ...details));
     let feedbackInput: FeedbackMessage | undefined;
+    const input = feedbackMessage(message.content, botId, !mentioned);
+    const issueIntent = typeof input === "string" ? undefined : feedbackNewIssueIntent(input);
+    const newIssue = issueIntent === "create";
     if (mentioned) {
       if (!feedback) reportFeedback?.("disabled");
       else if (!message.mentions?.users.has(botId)) reportFeedback?.("gateway_mention_missing");
       else if (message.reference?.type === MessageReferenceType.Forward) reportFeedback?.("forwarded");
-      else {
-        const input = feedbackMessage(message.content, botId);
-        if (typeof input === "string") reportFeedback?.(input);
-        else feedbackInput = input;
-      }
-    } else if (feedback && referenceId) {
-      const input = feedbackMessage(message.content, botId, true);
-      if (typeof input !== "string") feedbackInput = input;
+      else if (typeof input === "string") reportFeedback?.(input);
+      else if (issueIntent !== "question") feedbackInput = input;
+    } else if (feedback && referenceId && typeof input !== "string" && issueIntent !== "question") {
+      feedbackInput = input;
     }
-    const amendment = Boolean(referenceId && feedbackInput && feedbackAmendmentIntent(feedbackInput));
+    const amendment = Boolean(!newIssue && referenceId && feedbackInput && feedbackAmendmentIntent(feedbackInput));
     const announcementRepos = (channel.threadParentId === undefined && subscription?.repos) || [];
     const releaseReply = Boolean(announcementRepos.length && referenceId && feedbackInput && (mentioned || feedbackOmissionIntent(feedbackInput)));
-    if (!subscription && !mentioned && !amendment) return;
+    if (!subscription && !mentioned && !amendment && !newIssue) return;
     let firstReply = referenceId ? findCachedMessage?.(message.channelId, referenceId) : undefined;
     if (firstReply && (firstReply.id !== referenceId || firstReply.channelId !== message.channelId)) firstReply = undefined;
     if (!mentioned && firstReply && !isBotReplyTarget(firstReply, botId)) return;
@@ -126,7 +126,7 @@ export function createMentionHandler(
         if (!firstReply || !isBotReplyTarget(firstReply, botId) || admissionDeadline.aborted) return;
       }
 
-      if (!subscription && !mentioned && (!firstReply || !feedbackReceipt(firstReply.content))) return;
+      if (!subscription && !mentioned && !newIssue && (!firstReply || !feedbackReceipt(firstReply.content))) return;
 
       if (!question) {
         await sendDiscordReply(channel.sendPart, subscription
@@ -163,21 +163,26 @@ export function createMentionHandler(
       const stopTyping = addAbortListener(shutdown, () => clearInterval(typing));
       void sendTyping();
       try {
+        if (newIssue && (!feedback || !feedbackInput)) {
+          await sendDiscordReply(channel.sendPart, feedback ? clarifyNewIssue : "当前未启用 GitHub 反馈建单。", shutdown);
+          return;
+        }
         if (feedback && feedbackInput) {
           if (mentioned && !firstReply && referenceId) {
             firstReply = await fetchReply(message, fetchMessage, admissionDeadline, new Set([message.id]));
           }
           const target = firstReply && isBotReplyTarget(firstReply, botId) ? firstReply : undefined;
-          const context = (mentioned || amendment) && target && feedbackReceipt(target.content) ? "issue_context"
-            : releaseReply && target && isReleaseBroadcast(target, announcementRepos) ? "release_announcement" : undefined;
-          if (context || (mentioned && (message.type !== MessageType.Reply || firstReply))) {
+          const context = !newIssue && (mentioned || amendment) && target && feedbackReceipt(target.content) ? "issue_context"
+            : (releaseReply || newIssue) && target && isReleaseBroadcast(target, announcementRepos) ? "release_announcement" : undefined;
+          if (newIssue || context || (mentioned && (message.type !== MessageType.Reply || firstReply))) {
             const result = await feedback({
               ...feedbackInput,
               channelName: channel.name,
               threadParentName: channel.threadParentId === undefined ? undefined : channel.threadParentName ?? null,
               username: message.author.username,
               context,
-              discord: { message, botId, guildId, target, announcementRepos, fetchMessage },
+              newIssue,
+              discord: { message, botId, guildId, target, announcementRepos, fetchMessage, privateSource: channel.privateSource },
             }, shutdown, reportFeedback);
             if (result === false) return;
             if (typeof result === "string") {
@@ -189,6 +194,10 @@ export function createMentionHandler(
               return;
             }
             if (shutdown.aborted) return;
+            if (newIssue) {
+              await sendDiscordReply(channel.sendPart, clarifyNewIssue, shutdown);
+              return;
+            }
           }
           if (!subscription && !mentioned) return;
         }
@@ -275,10 +284,16 @@ export function listenForQuestions(client: Client, options: MentionOptions) {
     const channel = message.channel;
     if (!channel.isSendable()) return;
     const thread = channel.isThread() ? channel : undefined;
+    const everyone = message.guild.roles.everyone;
+    const permissions = everyone && channel.permissionsFor(everyone, false);
+    const permissionChannel = channel.isThread() ? channel.parent : channel;
+    const restricted = permissions ? !permissions.has(PermissionFlagsBits.ViewChannel, false)
+      : permissionChannel?.permissionOverwrites.cache.get(message.guildId)?.deny.has(PermissionFlagsBits.ViewChannel, false) === true;
     const task = handle(message, botId, {
       name: channel.name,
       threadParentId: thread?.parentId,
       threadParentName: thread?.parent?.name,
+      privateSource: channel.type === ChannelType.PrivateThread || restricted,
       sendTyping: () => channel.sendTyping(),
       sendPart: ({ failIfNotExists, ...part }, previousId) => previousId
         ? channel.send({ ...part, reply: { messageReference: previousId, failIfNotExists } })

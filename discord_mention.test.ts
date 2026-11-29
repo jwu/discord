@@ -9,7 +9,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
+import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, OverwriteType, PermissionFlagsBits, Routes, TextChannel, ThreadChannel, type MessageReplyOptions, type PrivateThreadChannel, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createFeedbackReporter } from "./bot_feedback.ts";
 import { readFeedbackSettings } from "./bot_settings.ts";
 import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
@@ -1310,6 +1310,8 @@ for (const mode of ["reply ping", "explicit mention", "silent reply"]) {
       assert.match(issue.body, /期望/);
       assert.ok(issue.body.includes(replayRelease));
       assert.match(issue.body, /当前无法确认消息可公开/);
+      assert.match(issue.body, /频道：未公开\n用户：未公开/);
+      assert.doesNotMatch(issue.body, /频道：releases|用户：reporter/);
       assert.ok(!issue.body.includes(`https://discord.com/channels/${guildId}/${channelId}/${announcementId}`));
       assert.ok(posted[0].content?.includes(`https://discord.com/channels/${guildId}/${channelId}/${announcementId}`));
       assert.doesNotMatch(`${issue.body}\n${posted[0].content}`, /fake-release-secret/);
@@ -1347,6 +1349,216 @@ for (const mode of ["reply ping", "explicit mention", "silent reply"]) {
     assert.deepEqual(schema.all(), durableSchema);
   });
 }
+
+for (const scope of ["regular channel", "private thread", "restricted channel"]) test(`Discord attribution follow-up in a ${scope}`, async (t) => {
+  const isPrivateThread = scope === "private thread";
+  const guildId = "123456789012345678";
+  const channelId = "123456789012345679";
+  const parentId = "123456789012345683";
+  const bot = { id: "123456789012345680", username: "iori", bot: true };
+  const johnny = { id: "123456789012345681", username: "JohnnyWu" };
+  const originalAuthor = { id: "123456789012345682", username: "original-reporter" };
+  const id = (n: number) => String(123456789012345690n + BigInt(n));
+  const ref = (message_id: string) => ({ message_id, channel_id: channelId, guild_id: guildId, type: MessageReferenceType.Default });
+  const base = { channel_id: channelId, guild_id: guildId, author: johnny, type: MessageType.Reply, mentions: [bot] };
+  const release = { ...base, id: id(0), author: bot, type: MessageType.Default, content: `${replayRepo} v0.14.0 发布` };
+  const original = { ...base, id: id(1), author: originalAuthor, content: "v0.14.0 发布通知少了更新内容。", message_reference: ref(release.id) };
+  const receipt = { ...base, id: id(2), author: bot, content: "已提交 GitHub Issue：https://github.com/jwu/discord/issues/2", message_reference: ref(original.id) };
+  const theme = "Issue，里头的内容，要说明来自哪个频道，哪个人给你的反馈";
+  const attribution = { ...base, id: id(3), content: `你写的这个[用户反馈] ${theme}`, message_reference: ref(receipt.id) };
+  const server = new Map([release, original, receipt, attribution].map((message) => [message.id, message]));
+  const client = new Client({ intents: [] });
+  client.user = Reflect.construct(ClientUser, [client, bot]);
+  const guild: Guild = Reflect.construct(Guild, [client, { id: guildId, unavailable: true }]);
+  client.guilds.cache.set(guild.id, guild);
+  const parent: TextChannel = Reflect.construct(TextChannel, [guild, {
+    id: isPrivateThread ? parentId : channelId, type: ChannelType.GuildText, name: "team-releases",
+    permission_overwrites: scope === "restricted channel" ? [
+      { id: guild.id, type: OverwriteType.Role, allow: "0", deny: String(PermissionFlagsBits.ViewChannel) },
+    ] : [],
+  }, client]);
+  assert.equal(guild.roles.everyone, undefined);
+  client.channels.cache.set(parent.id, parent);
+  if (isPrivateThread) {
+    const thread: PrivateThreadChannel = Reflect.construct(ThreadChannel, [guild, {
+      id: channelId, type: ChannelType.PrivateThread, name: "private-thread", parent_id: parentId,
+    }, client]);
+    client.channels.cache.set(thread.id, thread);
+  }
+  const posted: RESTPostAPIChannelMessageJSONBody[] = [];
+  const reads: string[] = [];
+  t.mock.method(client.rest, "get", async (route: string) => {
+    const messageId = route.split("/").at(-1) ?? "";
+    reads.push(messageId);
+    assert.equal(route, Routes.channelMessage(channelId, messageId));
+    return server.get(messageId);
+  });
+  t.mock.method(client.rest, "post", async (route: string, data?: RequestData) => {
+    if (route === Routes.channelTyping(channelId)) return;
+    assert.equal(route, Routes.channelMessages(channelId));
+    const body = data?.body as RESTPostAPIChannelMessageJSONBody;
+    posted.push(body);
+    const message = { ...base, id: id(10 + posted.length), author: bot, content: body.content ?? "",
+      message_reference: ref(body.message_reference?.message_id ?? "") };
+    server.set(message.id, message);
+    return message;
+  });
+  const github = t.mock.fn<typeof fetch>(async () => Response.json({ number: 3 }, { status: 201 }));
+  const { faux, feedback } = feedbackHarness(github, { reporterOptions: { releaseGitHub: { fetcher: github } } });
+  const asks: string[] = [];
+  const errors: unknown[] = [];
+  const drain = listenForQuestions(client, {
+    guildId, subscriptions: new Map([[parent.id, { repos: [replayRepo], askScope: "scope" }]]), askChannels: new Set(),
+    shutdown: new AbortController().signal,
+    fetchActivity: async () => snapshot,
+    ask: async ({ requestId }) => { asks.push(requestId); return "反馈 Issue 应说明来源频道和反馈人。"; },
+    feedback,
+    onError: (error) => { errors.push(error); },
+  });
+  async function receive(fields: Record<string, unknown>, bodyMention = false) {
+    const message: Message<true> = Reflect.construct(Message, [client, fields]);
+    assert.ok(message.mentions.users.has(bot.id));
+    assert.equal(message.content.includes(`<@${bot.id}>`), bodyMention);
+    client.emit(Events.MessageCreate, message);
+    await drain();
+  }
+  try {
+    await receive(attribution);
+    assert.equal(github.mock.callCount(), 0);
+    assert.equal(posted[0].message_reference?.message_id, attribution.id);
+    const expectedAsks = [attribution.id];
+    if (scope === "regular channel") {
+      const questions = ["创建一个 Issue 需要什么权限？", "Create a new issue where?", "创建一个 Issue 会自动通知维护者吗？",
+        "创建一个 Issue 需要管理员权限吗？", "请问，创建一个 Issue 需要管理员权限吗？", "你要建一个新的 Issue 来记录什么？", "你要建一个新的 Issue 来记录哪些问题"];
+      for (const [index, content] of questions.entries()) {
+        const messageId = id(50 + index * 2);
+        const mentionId = id(51 + index * 2);
+        await receive({ ...base, id: messageId, content, message_reference: ref(id(11)) });
+        await receive({ ...base, id: mentionId, content: `<@${bot.id}> ${content}`, message_reference: ref(id(11)) }, true);
+        expectedAsks.push(messageId, mentionId);
+      }
+      assert.equal(github.mock.callCount(), 0);
+      assert.deepEqual(asks, expectedAsks);
+    }
+    reads.length = 0;
+
+    faux.setResponses([(context) => {
+      assert.deepEqual(JSON.parse(String(context.messages.at(-1)?.content)), { excerpts: [attribution.content], context: "new_issue" });
+      return exactSuggestion(theme);
+    }]);
+    const request = { ...base, id: id(4), content: "那你要建一个新的 issue 来记录这个问题呀", message_reference: ref(id(11)) };
+    await receive(request);
+    if (scope !== "regular channel") {
+      assert.deepEqual(reads, []);
+      assert.equal(github.mock.callCount(), 0);
+      assert.match(posted[1].content ?? "", /请在一条消息里写明可以公开的具体问题/);
+      assert.deepEqual({ asks, errors }, { asks: [attribution.id], errors: [] });
+      return;
+    }
+    await receive(request);
+    assert.deepEqual(reads, [attribution.id]);
+    assert.equal(github.mock.callCount(), 1);
+    const [url, options] = github.mock.calls[0].arguments;
+    assert.deepEqual([url, options?.method], [replayIssueApi, "POST"]);
+    const issue = JSON.parse(String(options?.body));
+    assert.match(issue.title, /Issue.*哪个频道.*哪个人/);
+    assert.match(issue.body, /频道：未公开\n用户：未公开/);
+    assert.doesNotMatch(JSON.stringify(issue), /v0\.14\.0|issues\/2|team-releases|JohnnyWu|original-reporter|1234567890123456\d\d/);
+    assert.deepEqual(posted.slice(-1).map((part) => [part.message_reference?.message_id, part.content]), [
+      [request.id, "已提交 GitHub Issue：https://github.com/jwu/discord/issues/3"],
+    ]);
+    assert.deepEqual({ asks, errors }, { asks: expectedAsks, errors: [] });
+  } finally {
+    feedback.close();
+    await client.destroy();
+  }
+});
+
+test("a new Issue reply requires its own topic or an immediately preceding same-author topic within the thread", async () => {
+  const channelId = "thread";
+  const topic = "建议在通知中保留完整版本号。";
+  const source: ReplyMessage = { ...botMessage, channelId, id: "topic", content: topic, author: { id: "user" } };
+  const reply = (messageId: string) => ({ ...botReference, channelId, messageId });
+  const answer: ReplyMessage = { ...botMessage, channelId, type: MessageType.Reply, reference: reply(source.id) };
+  let previous: ReplyMessage | undefined = source;
+  let target = answer;
+  const requests: { title: string; body: string }[] = [];
+  const { faux, receive, replies, feedback, questions } = feedbackHarness(async (url, options) => {
+    assert.equal(url, replayIssueApi);
+    assert.equal(options?.method, "POST");
+    requests.push(JSON.parse(String(options?.body)));
+    return Response.json({ number: 6 }, { status: 201 });
+  }, { fetchMessage: async (_channel, id) => id === answer.id ? target : previous });
+  const fields = { channelId, type: MessageType.Reply, reference: reply(answer.id), content: "请新建一个 Issue 来记录这个问题。",
+    name: "private-thread", threadParentName: "private-parent", author: { id: "user", username: "private-person" } };
+  try {
+    for (const [id, message] of Object.entries({
+      missing: undefined,
+      foreign: { ...source, author: { id: "other" } },
+      crossChannel: { ...source, channelId: "other-channel" },
+      forwarded: { ...source, reference: { ...reply("forwarded"), type: MessageReferenceType.Forward } },
+      oversized: { ...source, content: "字".repeat(6001) },
+      private: { ...source, content: `${topic} 这段内部讨论请勿外传。` },
+      identity: { ...source, content: `${topic} 发言者是 private-person。` },
+      credential: { ...source, content: `${topic} key=fake-gh-read-value` },
+      link: { ...source, content: `${topic} https://discord.com/channels/123/456/789` },
+      mention: { ...source, content: `${topic} <@987>` },
+      vague: { ...source, content: "就是这个问题。" },
+      usageQuestion: { ...source, content: "创建一个 Issue 需要管理员权限吗？" },
+    })) {
+      previous = message;
+      await receive({ ...fields, id }, "general");
+    }
+    target = { ...answer, content: replayReceipt };
+    previous = source;
+    await receive({ ...fields, id: "receipt-is-boundary", content: "请新建一个 Issue 来修复这个问题。" }, "general");
+    assert.equal(requests.length, 0);
+    assert.equal(replies.length, 13);
+    assert.ok(replies.every(({ options }) => options.content?.includes("请在一条消息里写明可以公开的具体问题")));
+
+    target = answer;
+    const englishTopic = "Improve feedback Issue attribution.";
+    faux.setResponses([exactSuggestion(topic), exactSuggestion(topic), exactSuggestion(englishTopic)]);
+    await receive({ ...fields, id: "with-topic" }, "general");
+    await receive({ ...fields, id: "with-current-topic", content: `请新建一个 GitHub Issue：${topic}`, reference: reply(answer.id) }, "general");
+    await receive({ ...fields, id: "with-english-topic", name: "feedback", threadParentName: "discord", author: { id: "user", username: "issue" },
+      content: `Could you please file a new GitHub Issue: ${englishTopic}` }, "general");
+    await receive({ ...fields, id: "outside-configured-parent" }, "other");
+    assert.deepEqual(requests, [topic, topic, englishTopic].map((text) => ({
+      title: `[用户反馈] ${text}`, body: `内容：\n\n频道：未公开\n用户：未公开\n反馈：${text}`,
+    })));
+    assert.deepEqual(questions, []);
+    assert.ok(replies.slice(-3).every(({ options }) => options.content?.endsWith("/issues/6")));
+  } finally {
+    feedback.close();
+  }
+});
+
+test("new Issue replies have deterministic responses when disabled, rejected or unconfirmed", async () => {
+  const topic = "建议在通知中保留完整版本号。";
+  const message = { type: MessageType.Reply, reference: botReference, content: `请新建一个 Issue：${topic}` };
+  const disabled = harness({ askChannels: new Set(["channel"]), subscriptions: new Map() });
+  await disabled.receive(message);
+  assert.equal(disabled.replies[0].options.content, "当前未启用 GitHub 反馈建单。");
+  assert.deepEqual(disabled.questions, []);
+
+  let writes = 0;
+  const { faux, receive, replies, questions, feedback } = feedbackHarness(async () => {
+    if (++writes === 1) return new Response(null, { status: 403 });
+    throw new Error("connection lost after POST");
+  });
+  try {
+    faux.setResponses([exactSuggestion(topic), exactSuggestion(topic)]);
+    for (const id of ["rejected", "unconfirmed", "rejected", "unconfirmed"]) await receive({ ...message, id });
+    assert.equal(writes, 2);
+    assert.deepEqual(questions, []);
+    assert.deepEqual(replies.map(({ options }) => options.content), [
+      "暂时无法创建 GitHub Issue。", "暂时无法确认 GitHub Issue 是否已创建。请先查看反馈仓库。",
+    ]);
+  } finally {
+    feedback.close();
+  }
+});
 
 test("an old receipt can provide a same-author draft but can never authorize an Issue write", async () => {
   const original: ReplyMessage = {

@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { BotModelRefs } from "./bot_models.ts";
 import type { readFeedbackSettings } from "./bot_settings.ts";
-import { feedbackMessage, fetchReply, isAuthoredFeedbackExcerpt, isBotReplyTarget, maskInlineQuotes, replyTargetId, untilAborted,
+import { feedbackMessage, fetchReply, isAuthoredFeedbackExcerpt, isBotReplyTarget, maskInlineQuotes, readFeedbackReply, replyTargetId, untilAborted,
   type FeedbackMessage, type FetchMessage, type ReplyMessage } from "./discord_reply.ts";
 import { announcementReleases, discordMessageLink, feedbackReceipt, readFeedbackGitHub, readFeedbackRelease, selectAnnouncementRelease,
   type AnnouncementRelease } from "./feedback_context.ts";
@@ -16,6 +16,7 @@ const titleLimit = 100;
 const classificationTimeoutMs = 15_000;
 const unknownSubmission = "暂时无法确认 GitHub Issue 是否已创建。请先查看反馈仓库。";
 const rejectedSubmission = "暂时无法创建 GitHub Issue。";
+export const clarifyNewIssue = "未创建 GitHub Issue。请在一条消息里写明可以公开的具体问题，并注明要新建 Issue。";
 
 type FeedbackSource = { channelName?: string; threadParentName?: string | null; username?: string };
 type FeedbackDiscord = {
@@ -23,10 +24,11 @@ type FeedbackDiscord = {
   guildId: string;
   botId: string;
   target?: ReplyMessage;
+  privateSource?: boolean;
   announcementRepos: readonly string[];
   fetchMessage: FetchMessage;
 };
-type ClassifierContext = "release_announcement" | "issue_context";
+type ClassifierContext = "release_announcement" | "issue_context" | "new_issue";
 type FeedbackRow = {
   request_id: string;
   repo: string;
@@ -51,6 +53,50 @@ export function feedbackAmendmentIntent({ excerpts }: FeedbackMessage) {
     const edit = /补|加上|写明|写清|写进|\b(?:add|include|update)\b/iu.test(line);
     return (issue && edit) || (context && (issue || edit || /缺|遗漏|没(?:有|说|讲|写|交代)|\b(?:missing|lacks?|omits?)\b/iu.test(line)));
   }));
+}
+
+const newIssueCommand = /^(?:那(?:么)?[，, ]*)?(?:你(?:就|需要|得|要|应该|可以|能否)|请(?:你|帮我)?|麻烦(?:你)?|能不能|能否|帮我)?\s*(?:再|另|重新)?\s*(?:新建|建(?:立)?|创建|新?开|提交)\s*(?:一?(?:个|张|条)\s*)?(?:新(?:的)?\s*)?(?:github\s*)?(?:\bissue\b|工单|问题单|反馈单)|^(?:(?:then|please)\s+|(?:can|could|would) you\s+)*(?:open|file|create)\s+(?:(?:(?:a|an|another)\s+)(?:new\s+)?|new\s+)(?:github\s+)?(?:issue|ticket)\b/iu;
+const issueTopicPrefix = /^(?:(?:来|用来|用于)?\s*(?:记录|跟踪|报告|修复|解决)|关于|(?:for|about|to (?:track|report|record|fix|document|address))\s+)/iu;
+const referencedIssueTopic = /^(?:(?:这[个条项]|那[个条项]|此|该|上述)(?:问题|反馈|建议|需求)|(?:这|那)件事)[呀吧啊]?$|^(?:this|that|it)(?:\s+(?:issue|problem|feedback|suggestion))?(?:\s+please)?$/iu;
+const vagueIssueTopic = /^(?:就是|是|还是)?\s*(?:一下)?\s*(?:(?:这个|那个|此|该|上面|上述)?\s*(?:问题|反馈|事情|建议)|(?:这|那)件事)?\s*(?:呀|吧|啊|吗)?$|^(?:(?:this|that|it)(?:\s+(?:issue|problem|feedback|suggestion))?)?(?:\s+please)?$/iu;
+
+export function feedbackNewIssueIntent({ excerpts }: FeedbackMessage) {
+  let question = false;
+  for (const excerpt of excerpts) {
+    for (const [sentence] of maskInlineQuotes(excerpt).matchAll(/[^。！？!?\r\n]+[。！？!?]?/gu)) {
+      const text = sentence.trim();
+      const command = newIssueCommand.exec(text.replace(/^请问[：:，,]?\s*/u, ""));
+      if (!command) continue;
+      if (!text.startsWith("请问") && !/(?:[？?]|[吗么呢][。！.!]?)$/u.test(text)) {
+        const topic = text.slice(command[0].length).trim().replace(/[。！.!]$/u, "").trimEnd();
+        if (/^[呀吧啊]*$/u.test(topic) || /^[:：]/u.test(topic)) return "create";
+        const prefix = issueTopicPrefix.exec(topic);
+        if (prefix && referencedIssueTopic.test(topic.slice(prefix[0].length).trim())) return "create";
+      }
+      question = true;
+    }
+  }
+  if (question) return "question";
+}
+
+function hasIssueTopic({ excerpts }: FeedbackMessage) {
+  return excerpts.some((excerpt) => maskInlineQuotes(excerpt).split(/[。！？!?\r\n]/u).some((line) => {
+    const topic = line.trim().replace(newIssueCommand, "").trim().replace(/^[:：，,]\s*|[.。]+$/gu, "");
+    const subject = topic.replace(issueTopicPrefix, "").trim();
+    return !referencedIssueTopic.test(subject) && !vagueIssueTopic.test(subject);
+  }));
+}
+
+function isPrivateFeedback(text: string, source: FeedbackSource) {
+  if (/保密|勿(?:转发|公开|外传)|(?:别|不要|不能|禁止)(?:公开|外传|转发|告诉)|(?:内部|私有|私密|非公开)(?:消息|频道|讨论|内容|数据|对话|仓库)|\b(?:confidential|internal only|do not (?:share|publish|disclose)|private (?:channel|message|discussion|data|repo(?:sitory)?))\b/iu.test(text)) return true;
+  const normalized = normalizeSensitiveText(text);
+  function namesSource(name: string | null | undefined, prefix: string) {
+    const label = normalizeSensitiveText(name?.trim() ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return Boolean(label) && new RegExp(`${prefix}\\s*${label}(?![\\p{L}\\p{N}_-])`, "iu").test(normalized);
+  }
+  const channelPrefix = String.raw`(?:#|频道[:：]|\bchannel\s*:)`;
+  return namesSource(source.channelName, channelPrefix) || namesSource(source.threadParentName, channelPrefix) ||
+    namesSource(source.username, String.raw`(?:用户[:：]|用户是|发言者是|\b(?:user(?:name)?|author)\s*:|\bposted by\s+)`);
 }
 
 type ClassificationCode = "classification_timeout" | "classification_canceled" | "classification_provider_error"
@@ -148,7 +194,9 @@ function issueNumber(value: unknown) {
     Number.isSafeInteger(value.number) && value.number > 0) return value.number;
 }
 
-function formatIssue(suggestion: string, source: FeedbackSource, credentials: readonly string[]) {
+function formatFeedbackSource(source: FeedbackSource | undefined, credentials: readonly string[]) {
+  if (!source) return "频道：未公开\n用户：未公开";
+
   function safeName(value?: string | null) {
     if (!value?.isWellFormed()) return;
     const name = singleLine(value);
@@ -156,20 +204,21 @@ function formatIssue(suggestion: string, source: FeedbackSource, credentials: re
     return escapeIssueText(name);
   }
 
-  const heading = singleLine(suggestion);
-  const available = titleLimit - titlePrefix.length;
-  const summary = heading.length <= available
-    ? heading
-    : `${heading.slice(0, available - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd()}…`;
   const channelName = safeName(source.channelName);
   const channel = source.threadParentName === undefined
     ? channelName ?? "未知频道"
     : `${safeName(source.threadParentName) ?? "未知父频道"} / ${channelName ?? "未知线程"}`;
   const username = safeName(source.username) ?? "未知用户";
-  return {
-    title: titlePrefix + summary,
-    body: `内容：\n\n频道：${channel}\n用户：${username}\n反馈：${renderFeedbackText(suggestion)}`,
-  };
+  return `频道：${channel}\n用户：${username}`;
+}
+
+function formatIssue(suggestion: string, source: string) {
+  const heading = singleLine(suggestion);
+  const available = titleLimit - titlePrefix.length;
+  const summary = heading.length <= available
+    ? heading
+    : `${heading.slice(0, available - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd()}…`;
+  return { title: titlePrefix + summary, body: `内容：\n\n${source}\n反馈：${renderFeedbackText(suggestion)}` };
 }
 
 export function createFeedbackReporter(
@@ -424,9 +473,10 @@ export function createFeedbackReporter(
     return false;
   }
 
-  async function submit({ original, excerpts, discord, context, ...source }: FeedbackMessage & FeedbackSource & {
+  async function submit({ discord, context, newIssue, original, excerpts, ...source }: FeedbackMessage & FeedbackSource & {
     discord?: FeedbackDiscord;
-    context?: ClassifierContext;
+    context?: Exclude<ClassifierContext, "new_issue">;
+    newIssue?: boolean;
   }, signal: AbortSignal, report?: FeedbackDiagnostic) {
     if (signal.aborted) {
       report?.("preflight_canceled");
@@ -435,16 +485,33 @@ export function createFeedbackReporter(
     const message = discord?.message;
     const saved = message && replay(message);
     if (saved !== undefined) return saved;
-    if (containsSensitiveText(original, credentials)) {
-      report?.("preflight_sensitive");
-      return;
+    function preflight(text: string) {
+      if (containsSensitiveText(text, credentials) || (newIssue && isPrivateFeedback(text, source))) {
+        report?.("preflight_sensitive");
+        return false;
+      }
+      if (isAmbiguousFeedback(text)) {
+        report?.("preflight_ambiguous");
+        return false;
+      }
+      return true;
     }
-    if (isAmbiguousFeedback(original)) {
-      report?.("preflight_ambiguous");
-      return;
+    if (!preflight(original)) return newIssue ? clarifyNewIssue : undefined;
+
+    if (newIssue && !hasIssueTopic({ original, excerpts })) {
+      if (!discord?.target || discord.privateSource || context === "release_announcement") return clarifyNewIssue;
+      const lookup = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+      const previous = await readFeedbackReply(discord.message, discord.botId, discord.target, discord.fetchMessage, lookup, feedbackReceipt);
+      if (!previous) return clarifyNewIssue;
+      const input = feedbackMessage(previous.content, discord.botId, true);
+      if (typeof input === "string" || !preflight(input.original) || !hasIssueTopic(input) || feedbackNewIssueIntent(input) === "question") return clarifyNewIssue;
+      excerpts = input.excerpts;
     }
-    const suggestion = await classify(excerpts, signal, report, context);
-    if (!suggestion || signal.aborted) return;
+    const suggestion = await classify(excerpts, signal, report, context ?? (newIssue ? "new_issue" : undefined));
+    if (signal.aborted) return;
+    if (!suggestion) return newIssue ? clarifyNewIssue : undefined;
+    const selected = { original: suggestion, excerpts: [suggestion] };
+    if (newIssue && (!hasIssueTopic(selected) || feedbackNewIssueIntent(selected))) return clarifyNewIssue;
     if (context === "issue_context" && discord) return amend(discord, suggestion, signal, report);
 
     const authored = excerpts.join("\n");
@@ -460,7 +527,9 @@ export function createFeedbackReporter(
       return `${announcement.reply}\n\n未能核实该 Release 的公开范围。可在当前频道补充播报，GitHub 未建单。`;
     }
     const proposal = announcement?.issue;
-    const issue = proposal ? { title: proposal.title, body: proposal.body } : formatIssue(suggestion, source, credentials);
+    // Discord history and Release replies lack a public-source check for their metadata.
+    const origin = formatFeedbackSource(proposal || newIssue || discord?.privateSource ? undefined : source, credentials);
+    const issue = proposal ? { title: proposal.title, body: `${origin}\n\n${proposal.body}` } : formatIssue(suggestion, origin);
     if (message && !reserve.run(message.id, repo, message.channelId, message.author.id,
       proposal?.originalFeedback ?? renderFeedbackText(suggestion), proposal?.context ?? null).changes) return false;
     const outcome = await writeIssue(issue, signal, report);
