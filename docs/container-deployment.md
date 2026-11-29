@@ -47,7 +47,7 @@ npm run deploy -- --rollback
 
 手工部署仅作为应急备用，执行前必须经过用户同意。安装候选版本的配置和单元前，保留旧镜像及其 ID，并备份旧配置、单元和转发脚本，供回滚使用。
 
-需要支持 Quadlet 的 rootless Podman、GitHub CLI、宿主机 `/usr/bin/node`、Magpie 和本机代理。镜像使用 Node.js 24。只在构建时使用宿主机网络访问依赖，服务运行时使用 `Network=none`。在目标主机的仓库根目录维护正式环境的 `./settings.json`，文件权限为 `0600`。将下面的版本号替换为要部署的 Release，并在同一个 Bash 脚本或子 shell 中运行。 [配置格式](configuration.md#配置示例)
+需要支持 Quadlet 的 rootless Podman、GitHub CLI、宿主机 `/usr/bin/node`、Magpie 和本机代理。镜像使用 Node.js 24。只在构建时使用宿主机网络访问依赖，服务运行时使用 `Network=none`。在目标主机的仓库根目录维护正式环境的 `./settings.json`，文件权限为 `0600`。将下面的版本号替换为要部署的 Release，并在同一个 Bash 脚本或子 shell 中运行。 [配置格式](../README.md#安装与配置)
 
 ```bash
 set -euo pipefail

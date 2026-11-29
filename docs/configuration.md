@@ -1,30 +1,6 @@
 # 配置与运行参考
 
-## 配置示例
-
-1. 创建 Discord 应用，用 `bot` 安装范围将 Bot 加入服务器。在 **Bot → Privileged Gateway Intents** 下开启 **Message Content Intent**。授予 **View Channel**、**Send Messages**、**Read Message History** 和 **Send Messages in Threads** 权限。开启 Discord 开发者模式后复制服务器和频道 ID。 [Discord Developer Portal](https://discord.com/developers/applications)
-2. 在仓库根目录创建 `settings.test.json`，复制下方示例并替换 Bot Token、服务器 ID、频道 ID 和仓库名。用 `chmod 600 settings.test.json` 限制文件权限。本地运行时去掉两个 SQLite 路径的 `/state/` 前缀。正式部署使用 `settings.json` 并保留 `/state/` 路径。
-3. 示例使用本机 Magpie（默认 `http://127.0.0.1:3425/v1`）。先启动 Magpie 并确认它提供 `group/workhorse`，或用 `DISCORD_ASK_MODEL` 指定可用模型。本地也可将 `DISCORD_MODEL_PROVIDER` 设为 `openai`，并在同一文件中填写 `OPENAI_API_KEY`。
-
-```json
-{
-  "DISCORD_BOT_TOKEN": "替换为 Bot Token",
-  "DISCORD_GUILD_ID": "123456789012345678",
-  "DISCORD_CHANNEL_REPOS": {
-    "123456789012345679": {
-      "repos": ["cli/cli", "astral-sh/uv"],
-      "events": { "push": null, "issues": 3600 },
-      "pollIntervalSeconds": 300
-    }
-  },
-  "DISCORD_ASK_CHANNELS": ["123456789012345680"],
-  "DISCORD_MODEL_PROVIDER": "magpie",
-  "STATE_PATH": "/state/github-discord.sqlite3",
-  "DISCORD_ASK_STATE_PATH": "/state/discord-ask.sqlite3"
-}
-```
-
-此示例即时推送 Push、每小时汇总 Issue，并将另一个频道设为仅问答频道。
+Discord 应用设置和 JSON 示例见 [README](../README.md#安装与配置)。
 
 ## 配置项
 
