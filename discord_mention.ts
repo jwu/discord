@@ -1,8 +1,9 @@
 import { addAbortListener } from "node:events";
 import { ConversationBusy } from "@earendil-works/pi-durable";
-import { ApplicationCommandType, Constants, Events, MessageReferenceType, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
-import type { createFeedbackReporter, FeedbackDiagnostic } from "./bot_feedback.ts";
+import { ApplicationCommandType, Constants, Events, MessageReferenceType, MessageType, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
+import { feedbackAmendmentIntent, feedbackOmissionIntent, type createFeedbackReporter, type FeedbackDiagnostic } from "./bot_feedback.ts";
 import { feedbackMessage, fetchReply, isBotReplyTarget, readReplyHistory, replyTargetId, sendDiscordReply, stripBotMention, untilAborted, type FeedbackMessage, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
+import { feedbackReceipt, isReleaseBroadcast } from "./feedback_context.ts";
 import type { openProjectAgent, ProjectSnapshot } from "./project_agent.ts";
 import type { ProjectChannel } from "./project_channels.ts";
 
@@ -18,6 +19,8 @@ type QuestionChannel = {
   sendTyping(): Promise<unknown>;
   sendPart: SendReplyPart;
 };
+type FeedbackReporter = ReturnType<typeof createFeedbackReporter>;
+type FeedbackReply = Exclude<ReturnType<FeedbackReporter["replay"]>, false | undefined>;
 type MentionOptions = {
   guildId: string;
   subscriptions: ReadonlyMap<string, Pick<ProjectChannel, "repos" | "askScope">>;
@@ -25,7 +28,7 @@ type MentionOptions = {
   shutdown: AbortSignal;
   fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number): Promise<ProjectSnapshot>;
   ask: Awaited<ReturnType<typeof openProjectAgent>>["ask"];
-  feedback?: ReturnType<typeof createFeedbackReporter>;
+  feedback?: ((...args: Parameters<FeedbackReporter>) => ReturnType<FeedbackReporter>) & Partial<Pick<FeedbackReporter, "replay">>;
   onFeedbackDiagnostic?(requestId: string, ...details: Parameters<FeedbackDiagnostic>): void;
   onError(error: unknown): void;
 };
@@ -47,6 +50,10 @@ async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSig
 }
 
 type PendingQuestion = { verification?: Promise<boolean> };
+async function sendFeedbackReply(channel: QuestionChannel, result: FeedbackReply, signal: AbortSignal) {
+  const receiptId = await sendDiscordReply(channel.sendPart, result.content, signal, result.nonce);
+  if (receiptId) result.saveReceipt(receiptId);
+}
 
 export function createMentionHandler(
   { guildId, subscriptions, askChannels, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, feedback, onFeedbackDiagnostic, onError }:
@@ -60,14 +67,23 @@ export function createMentionHandler(
     if (!channelId) return;
     const subscription = subscriptions.get(channelId);
     if (!subscription && !askChannels.has(channelId)) return;
+    if (feedbackMessages.has(message.id)) return;
+    const replay = feedback?.replay?.(message);
+    if (replay !== undefined) {
+      if (!replay) return;
+      feedbackMessages.add(message.id);
+      try {
+        await sendFeedbackReply(channel, replay, shutdown);
+      } finally {
+        feedbackMessages.delete(message.id);
+      }
+      return;
+    }
 
     const text = stripBotMention(message.content, botId);
     const mentioned = text !== message.content;
-    if (!subscription && !mentioned) return;
-    const referenceId = mentioned ? undefined : replyTargetId(message);
+    const referenceId = replyTargetId(message);
     if (!mentioned && (!referenceId || referenceId === message.id)) return;
-    let firstReply = referenceId ? findCachedMessage?.(message.channelId, referenceId) : undefined;
-    if (firstReply && !isBotReplyTarget(firstReply, botId)) return;
 
     const question = text.trim();
     const reportFeedback: FeedbackDiagnostic | undefined = onFeedbackDiagnostic && ((...details) => onFeedbackDiagnostic(message.id, ...details));
@@ -81,8 +97,18 @@ export function createMentionHandler(
         if (typeof input === "string") reportFeedback?.(input);
         else feedbackInput = input;
       }
+    } else if (feedback && referenceId) {
+      const input = feedbackMessage(message.content, botId, true);
+      if (typeof input !== "string") feedbackInput = input;
     }
-    if (feedbackInput && feedbackMessages.has(message.id)) return;
+    const amendment = Boolean(referenceId && feedbackInput && feedbackAmendmentIntent(feedbackInput));
+    const announcementRepos = (channel.threadParentId === undefined && subscription?.repos) || [];
+    const releaseReply = Boolean(announcementRepos.length && referenceId && feedbackInput && (mentioned || feedbackOmissionIntent(feedbackInput)));
+    if (!subscription && !mentioned && !amendment) return;
+    let firstReply = referenceId ? findCachedMessage?.(message.channelId, referenceId) : undefined;
+    if (firstReply && (firstReply.id !== referenceId || firstReply.channelId !== message.channelId)) firstReply = undefined;
+    if (!mentioned && firstReply && !isBotReplyTarget(firstReply, botId)) return;
+    if (feedbackInput) feedbackMessages.add(message.id);
     const pendingKey = `${message.channelId}:${message.author.id}`;
     const previous = pending.get(pendingKey);
     const needsVerification = !mentioned && !firstReply;
@@ -100,6 +126,8 @@ export function createMentionHandler(
         if (!firstReply || !isBotReplyTarget(firstReply, botId) || admissionDeadline.aborted) return;
       }
 
+      if (!subscription && !mentioned && (!firstReply || !feedbackReceipt(firstReply.content))) return;
+
       if (!question) {
         await sendDiscordReply(channel.sendPart, subscription
           ? "请 @ Bot 或回复 Bot 的消息，并写上你的问题。"
@@ -114,7 +142,7 @@ export function createMentionHandler(
         // A lookup still unverified at the waiter's deadline can no longer reserve the slot.
         if (admissionDeadline.aborted && blocker?.verification) blocker = undefined;
       }
-      if (shutdown.aborted || (feedbackInput && feedbackMessages.has(message.id))) return;
+      if (shutdown.aborted) return;
       if (blocker && blocker !== slot) {
         await sendDiscordReply(channel.sendPart, "上一条问题还在处理中，请稍后再问。", shutdown);
         return;
@@ -136,26 +164,36 @@ export function createMentionHandler(
       void sendTyping();
       try {
         if (feedback && feedbackInput) {
-          feedbackMessages.add(message.id);
-          let feedbackReply: string | undefined;
-          try {
-            feedbackReply = await feedback({
+          if (mentioned && !firstReply && referenceId) {
+            firstReply = await fetchReply(message, fetchMessage, admissionDeadline, new Set([message.id]));
+          }
+          const target = firstReply && isBotReplyTarget(firstReply, botId) ? firstReply : undefined;
+          const context = (mentioned || amendment) && target && feedbackReceipt(target.content) ? "issue_context"
+            : releaseReply && target && isReleaseBroadcast(target, announcementRepos) ? "release_announcement" : undefined;
+          if (context || (mentioned && (message.type !== MessageType.Reply || firstReply))) {
+            const result = await feedback({
               ...feedbackInput,
               channelName: channel.name,
               threadParentName: channel.threadParentId === undefined ? undefined : channel.threadParentName ?? null,
               username: message.author.username,
+              context,
+              discord: { message, botId, guildId, target, announcementRepos, fetchMessage },
             }, shutdown, reportFeedback);
-          } finally {
-            if (!feedbackReply) feedbackMessages.delete(message.id);
+            if (result === false) return;
+            if (typeof result === "string") {
+              await sendDiscordReply(channel.sendPart, result, shutdown);
+              return;
+            }
+            if (result) {
+              await sendFeedbackReply(channel, result, shutdown);
+              return;
+            }
+            if (shutdown.aborted) return;
           }
-          if (feedbackReply) {
-            await sendDiscordReply(channel.sendPart, feedbackReply, shutdown);
-            return;
-          }
-          if (shutdown.aborted) return;
+          if (!subscription && !mentioned) return;
         }
         const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
-        const historyDeadline = feedbackInput
+        const historyDeadline = mentioned && feedbackInput
           ? AbortSignal.any([deadline, AbortSignal.timeout(5_000)])
           : admissionDeadline;
         using stopTypingAtDeadline = addAbortListener(deadline, () => clearInterval(typing));
@@ -191,6 +229,7 @@ export function createMentionHandler(
         clearInterval(typing);
       }
     } finally {
+      if (feedbackInput) feedbackMessages.delete(message.id);
       if (cancellation) await cancellation;
       if (!cancellation || shutdown.aborted) release();
       checking?.resolve(false);

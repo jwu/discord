@@ -12,6 +12,7 @@
 !discord_mention.ts
 !discord_publish.ts
 !discord_reply.ts
+!feedback_context.ts
 !github_ask_tools.ts
 !github_rest.ts
 !migrate_feed.ts

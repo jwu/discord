@@ -44,15 +44,23 @@ async function main() {
   const prompts = loadProjectPrompts(console.log);
   const feedbackInstructions = feedbackSettings && loadFeedbackInstructions(console.log);
   const { models, modelRefs } = await configureBotModels(env, fetch, subscriptions.size > 0);
-  const feedback = feedbackSettings && feedbackInstructions
-    ? createFeedbackReporter(feedbackSettings, models, modelRefs.ask, feedbackInstructions, {
-      knownCredentials: [token, githubToken, env.OPENAI_API_KEY, env.MAGPIE_API_KEY],
-    })
-    : undefined;
-  const askModel = `模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId}`;
-  console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
   const agent = await openProjectAgent({ models, modelRefs, prompts, statePath, github: { token: githubToken } });
+  let feedback: ReturnType<typeof createFeedbackReporter> | undefined;
+  if (feedbackSettings && feedbackInstructions) {
+    try {
+      feedback = createFeedbackReporter(feedbackSettings, models, modelRefs.ask, feedbackInstructions, {
+        knownCredentials: [token, env.OPENAI_API_KEY, env.MAGPIE_API_KEY],
+        releaseGitHub: { token: githubToken },
+        statePath,
+      });
+    } catch (error) {
+      await agent.close();
+      throw error;
+    }
+  }
+  const askModel = `模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId}`;
+  console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
   console.log(`Pi Durable SQLite 路径为 ${statePath}`);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
@@ -166,7 +174,11 @@ async function main() {
         await pollTask;
         await agent.close();
       } finally {
-        await client.destroy();
+        try {
+          feedback?.close();
+        } finally {
+          await client.destroy();
+        }
       }
     });
   }

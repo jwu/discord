@@ -21,13 +21,13 @@ export function stripBotMention(content: string, botId: string) {
 
 const inlineQuotes = /(?<!`)(?<inline>`+)(?!`)[^\r\n]*?(?<!`)\k<inline>(?!`)|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]+"|(?<!\p{L})'[^']+'(?!\p{L})/gu;
 
-function maskInlineQuotes(content: string) {
+export function maskInlineQuotes(content: string) {
   return content.replace(inlineQuotes, (quote) => " ".repeat(quote.length));
 }
 
 export type FeedbackMessage = { original: string; excerpts: readonly string[] };
 
-export function feedbackMessage(content: string, botId: string): FeedbackMessage | "no_authored_mention" | "no_authored_excerpt" {
+export function feedbackMessage(content: string, botId: string, addressedByReply = false): FeedbackMessage | "no_authored_mention" | "no_authored_excerpt" {
   const mention = new RegExp(`<@!?${botId}>`, "g");
   const excerpts: string[] = [];
   let mentioned = false;
@@ -61,7 +61,7 @@ export function feedbackMessage(content: string, botId: string): FeedbackMessage
     start = match.index + match[0].length;
   }
   addBlock(content.slice(start));
-  if (!mentioned) return "no_authored_mention";
+  if (!mentioned && !addressedByReply) return "no_authored_mention";
   if (!excerpts.length) return "no_authored_excerpt";
   return { original: content.replace(mention, " "), excerpts };
 }
@@ -346,15 +346,20 @@ export function splitDiscordReply(content: string): string[] {
 
 export type SendReplyPart = (options: MessageReplyOptions, previousId?: string) => Promise<{ id: string }>;
 
-export async function sendDiscordReply(sendPart: SendReplyPart, content: string, signal: AbortSignal) {
+export async function sendDiscordReply(sendPart: SendReplyPart, content: string, signal: AbortSignal, noncePrefix?: string) {
+  let firstId: string | undefined;
   let previousId: string | undefined;
+  let index = 0;
   for (const part of splitDiscordReply(content)) {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     const sent = await untilAborted(deadline, () => sendPart({
       content: part, allowedMentions: { parse: [], repliedUser: false }, failIfNotExists: false,
+      ...(noncePrefix ? { nonce: `${noncePrefix}-${index++}`, enforceNonce: true } : {}),
     }, previousId));
     if (signal.aborted) return;
     deadline.throwIfAborted();
     previousId = sent?.id;
+    firstId ??= previousId;
   }
+  return firstId;
 }

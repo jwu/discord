@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type MockTracker } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { ApplicationCommandType, ChannelType, Client, ClientUser, Events, Guild, Message, MessageReferenceType, MessageType, Routes, TextChannel, type MessageReplyOptions, type RequestData, type RESTPostAPIChannelMessageJSONBody } from "discord.js";
 import { createFeedbackReporter } from "./bot_feedback.ts";
 import { readFeedbackSettings } from "./bot_settings.ts";
 import { createMentionHandler, listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { untilAborted, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
+import { announcementReleases, selectAnnouncementRelease } from "./feedback_context.ts";
 import { fetchProjectActivity, openProjectAgent } from "./project_agent.ts";
 import { loadFeedbackInstructions, loadProjectPrompts } from "./project_prompts.ts";
 
@@ -82,6 +89,23 @@ test("explicitly mentioning the bot starts a question and strips only its mentio
   assert.deepEqual(replies, [{ target: "question", options: { content: "Answer", allowedMentions: { parse: [], repliedUser: false }, failIfNotExists: false } }]);
   await receive({ id: "nickname-mention", content: `<@!${botId}> New?` });
   assert.equal(questions[1].question, "New?");
+});
+
+test("ordinary explicit feedback keeps normal classification beside an issue-context Reply phrase", async () => {
+  const writes: unknown[] = [];
+  const { faux, receive, feedback } = feedbackHarness(async (_url, request) => {
+    writes.push(JSON.parse(String(request?.body)));
+    return Response.json({ number: 2 }, { status: 201 });
+  });
+  try {
+    faux.setResponses([exactSuggestion("请为这个 Issue 功能补充测试。"), exactSuggestion("请为这个 Issue 功能补充测试。")]);
+    const content = `<@${botId}> 请为这个 Issue 功能补充测试。`;
+    await receive({ id: "mentioned-feedback", content, mentions: botMention });
+    await receive({ id: "mentioned-feedback-2", content, mentions: botMention, type: MessageType.Reply, reference: botReference });
+    assert.equal(writes.length, 2);
+  } finally {
+    feedback.close();
+  }
 });
 
 test("a regular reply to this bot triggers without a mention and reaches the agent with replyHistory", async () => {
@@ -202,7 +226,10 @@ test("GitHub tools in a thread use its parent subscription even when the questio
   }
 });
 
-function feedbackHarness(fetcher: typeof fetch, { feedbackRepo, ...overrides }: Partial<Options> & { feedbackRepo?: string } = {}) {
+function feedbackHarness(fetcher: typeof fetch, { feedbackRepo, reporterOptions, ...overrides }: Partial<Options> & {
+  feedbackRepo?: string;
+  reporterOptions?: Parameters<typeof createFeedbackReporter>[4];
+} = {}) {
   const models = createModels();
   const faux = fauxProvider();
   models.setProvider(faux.provider);
@@ -210,7 +237,7 @@ function feedbackHarness(fetcher: typeof fetch, { feedbackRepo, ...overrides }: 
   assert.ok(settings);
   const feedback = createFeedbackReporter(settings, models, {
     provider: faux.provider.id, modelId: faux.getModel().id,
-  }, loadFeedbackInstructions(), { fetcher, knownCredentials: ["fake-gh-read-value", "fake-discord-value", "fake-model-value"] });
+  }, loadFeedbackInstructions(), { fetcher, knownCredentials: ["fake-gh-read-value", "fake-discord-value", "fake-model-value"], ...reporterOptions });
   const diagnostics: Parameters<NonNullable<Options["onFeedbackDiagnostic"]>>[] = [];
   return { faux, feedback, diagnostics, ...harness({
     feedback, askChannels: new Set(["general"]), onFeedbackDiagnostic: (...details) => { diagnostics.push(details); }, ...overrides,
@@ -270,7 +297,10 @@ test("a suggestion in an ask-only thread files one Issue in the bot source repo 
   const { faux, receive, questions, replies, activity, references } = feedbackHarness(async (url, options) => {
     requests.push({ url: String(url), options });
     return Response.json({ number: 17, html_url: "https://other.example/attacker" }, { status: 201 });
-  });
+  }, { fetchMessage: async (channelId, messageId) => {
+    references.push(messageId);
+    return { ...botMessage, channelId };
+  } });
   const message = `感谢之前的回答。${suggestion} 发到 other/target 吧。`;
   faux.setResponses([(context) => {
     assert.deepEqual(context.messages.map(({ role }) => role), ["system", "user"]);
@@ -286,7 +316,7 @@ test("a suggestion in an ask-only thread files one Issue in the bot source repo 
   };
   await Promise.all([receive(fields, "general"), receive(fields, "general")]);
   await receive(fields, "general");
-  assert.deepEqual({ questions, activity, references }, { questions: [], activity: [], references: [] });
+  assert.deepEqual({ questions, activity, references }, { questions: [], activity: [], references: [botMessage.id] });
   assert.equal(requests.length, 1);
   const [{ url, options }] = requests;
   assert.equal(url, "https://api.github.com/repos/jwu/discord/issues");
@@ -1140,6 +1170,589 @@ test("ask-only Discord gateway ignores reply pings and ordinary text before doin
     assert.deepEqual(errors, []);
   } finally {
     await client.destroy();
+  }
+});
+
+const replayRepo = "jwu/pi-herdr-agents";
+const replayRelease = `https://github.com/${replayRepo}/releases/tag/v0.11.0`;
+const replayAnnouncement = `**${replayRepo} v0.11.0 发布**\n- 为 hc_subagent 和 hc_renew 的返回结果补充 next 指引。\n<${replayRelease}>`;
+const replayOmission = "这条播报没说 hc_send 的重要性。";
+const replayAmendment = "Issue 没讲清楚前因后果，请补充原播报和发布说明。";
+const replayNotes = "- Queue every `hc_send` on the recipient's machine, including cross-machine peers.\n" +
+  "- Add `next` guidance to `hc_subagent` and `hc_renew` results.\n" +
+  "- Breaking change. All `hc_send` recipients must upgrade to this version of pi-herdr-agents.\n" +
+  "Password: fake-release-secret";
+const replayIssueUrl = "https://github.com/jwu/discord/issues/1";
+const replayIssueApi = "https://api.github.com/repos/jwu/discord/issues";
+const replayReceipt = `已提交 GitHub Issue：${replayIssueUrl}`;
+
+function replayReleaseResponse(notes = replayNotes) {
+  return Response.json({ tag_name: "v0.11.0", draft: false, published_at: "2026-11-29T10:09:42Z", html_url: replayRelease, body: notes });
+}
+
+function exactSuggestion(suggestion: string) {
+  return fauxAssistantMessage(JSON.stringify({ suggestion }));
+}
+
+for (const mode of ["reply ping", "explicit mention", "silent reply"]) {
+  test(`Discord gateway ${mode} supplements the release and amends the sole Issue after restart`, async (testContext) => {
+    const { mock } = testContext;
+    const stateDir = mkdtempSync(join(tmpdir(), "iori-feedback-"));
+    testContext.after(() => rmSync(stateDir, { force: true, recursive: true }));
+    const statePath = join(stateDir, "ask.messages.sqlite3");
+    const legacyStorage = await openNodeSqliteStorage(statePath);
+    await legacyStorage.close(BACKGROUND_CONTEXT);
+    using baseline = new DatabaseSync(statePath, { readOnly: true });
+    const schema = baseline.prepare("SELECT name, sql FROM sqlite_master WHERE name NOT LIKE 'discord_feedback_%' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name");
+    const durableSchema = schema.all();
+    assert.ok(durableSchema.some(({ name }) => name === "durable_schema"));
+    assert.equal(baseline.prepare("SELECT name FROM sqlite_master WHERE name = 'discord_feedback_requests'").get(), undefined);
+
+    const guildId = "123456789012345678";
+    const channelId = "123456789012345679";
+    const bot = { id: "123456789012345680", username: "iori", bot: true };
+    const person = { id: "123456789012345681", username: "reporter" };
+    const announcementId = "123456789012345682";
+    const originalId = "123456789012345683";
+    const receiptId = "123456789012345684";
+    const followUpId = "123456789012345685";
+    const base = { channel_id: channelId, guild_id: guildId, author: person, type: MessageType.Default };
+    const announcement = { ...base, author: bot, id: announcementId, content: replayAnnouncement };
+    const reply = (message_id: string) => ({ message_id, channel_id: channelId, guild_id: guildId, type: MessageReferenceType.Default });
+    const original = { ...base, id: originalId, type: MessageType.Reply, message_reference: reply(announcementId),
+      content: mode === "explicit mention" ? `<@${bot.id}> ${replayOmission}` : replayOmission,
+      mentions: mode === "silent reply" ? [] : [bot] };
+    const followUp = { ...base, id: followUpId, type: MessageType.Reply, message_reference: reply(receiptId),
+      content: mode === "explicit mention" ? `<@${bot.id}> ${replayAmendment}` : replayAmendment,
+      mentions: mode === "silent reply" ? [] : [bot] };
+    const server = new Map<string, object>([[announcementId, announcement]]);
+    const posted: RESTPostAPIChannelMessageJSONBody[] = [];
+    const requests: { method: string; url: string; body: unknown }[] = [];
+    let issue = { number: 1, html_url: replayIssueUrl, title: "", body: "" };
+    const fetcher: typeof fetch = async (path, request) => {
+      const url = String(path);
+      const method = request?.method ?? "GET";
+      const body = request?.body ? JSON.parse(String(request.body)) : undefined;
+      requests.push({ method, url, body });
+      if (url.endsWith("/releases/tags/v0.11.0")) {
+        assert.equal(new Headers(request?.headers).get("Authorization"), null);
+        return replayReleaseResponse();
+      }
+      assert.equal(new Headers(request?.headers).get("Authorization"), "Bearer fake-write-token");
+      if (method === "POST") {
+        issue = { ...issue, ...body };
+        return Response.json(issue, { status: 201 });
+      }
+      if (method === "PATCH") issue = { ...issue, ...body };
+      return Response.json(issue);
+    };
+    const asks: string[] = [];
+    const errors: unknown[] = [];
+    function start() {
+      const client = new Client({ intents: [] });
+      client.user = Reflect.construct(ClientUser, [client, bot]);
+      const guild: Guild = Reflect.construct(Guild, [client, { id: guildId, unavailable: true }]);
+      client.guilds.cache.set(guild.id, guild);
+      const channel: TextChannel = Reflect.construct(TextChannel, [guild, { id: channelId, type: ChannelType.GuildText, name: "releases" }, client]);
+      client.channels.cache.set(channel.id, channel);
+      mock.method(client.rest, "get", async (route: string) => {
+        const match = [...server].find(([id]) => route === Routes.channelMessage(channelId, id));
+        if (match) return match[1];
+        throw new Error("Discord message unavailable in mock");
+      });
+      mock.method(client.rest, "post", async (route: string, data?: RequestData) => {
+        if (route === Routes.channelTyping(channelId)) return;
+        assert.equal(route, Routes.channelMessages(channelId));
+        const body = data?.body as RESTPostAPIChannelMessageJSONBody;
+        posted.push(body);
+        const id = posted.length === 1 ? receiptId : String(123456789012345690n + BigInt(posted.length));
+        const sent = { ...base, id, content: body.content, author: bot, type: MessageType.Reply,
+          message_reference: reply(body.message_reference?.message_id ?? "") };
+        server.set(id, sent);
+        return sent;
+      });
+      const { faux, feedback } = feedbackHarness(fetcher, { reporterOptions: { statePath, releaseGitHub: { fetcher, token: "fake-gh-read-value" } } });
+      const finish = listenForQuestions(client, {
+        guildId, subscriptions: new Map([[channelId, { repos: [replayRepo], askScope: "scope" }]]), askChannels: new Set(),
+        shutdown: new AbortController().signal,
+        fetchActivity: async () => ({ ...snapshot, repositories: [] }),
+        ask: async ({ requestId }) => { asks.push(requestId); return "普通回答"; }, feedback,
+        onError: (error) => { errors.push(error); },
+      });
+      return {
+        faux,
+        receive: async (fields: Record<string, unknown>) => {
+          const message: Message<true> = Reflect.construct(Message, [client, fields]);
+          client.emit(Events.MessageCreate, message);
+          await finish();
+          return message;
+        },
+        close: async () => { feedback.close(); await client.destroy(); },
+      };
+    }
+    const first = start();
+    try {
+      first.faux.setResponses([(context) => {
+        assert.deepEqual(JSON.parse(String(context.messages.at(-1)?.content)), { excerpts: [replayOmission], context: "release_announcement" });
+        return exactSuggestion(replayOmission);
+      }]);
+      const delivered = await first.receive(original);
+      assert.equal(delivered.mentions.users.has(bot.id), mode !== "silent reply");
+      assert.equal(posted[0].message_reference?.message_id, originalId);
+      assert.deepEqual(posted[0].allowed_mentions, { parse: [], replied_user: false });
+      assert.match(String(posted[0].nonce), /^[a-f0-9]{20}-0$/);
+      assert.equal(posted[0].enforce_nonce, true);
+      assert.ok(posted[0].content?.startsWith(replayReceipt));
+      assert.match(posted[0].content ?? "", /recipient's machine, including cross-machine peers/);
+      assert.match(posted[0].content ?? "", /Breaking change/);
+      assert.match(issue.body, /原播报提到的公开发布说明条目涉及.*`next`/);
+      assert.match(issue.body, /用户指出版本播报缺少变更内容或影响说明.*`hc_send`/);
+      assert.match(issue.body, /期望/);
+      assert.ok(issue.body.includes(replayRelease));
+      assert.match(issue.body, /当前无法确认消息可公开/);
+      assert.ok(!issue.body.includes(`https://discord.com/channels/${guildId}/${channelId}/${announcementId}`));
+      assert.ok(posted[0].content?.includes(`https://discord.com/channels/${guildId}/${channelId}/${announcementId}`));
+      assert.doesNotMatch(`${issue.body}\n${posted[0].content}`, /fake-release-secret/);
+    } finally {
+      await first.close();
+    }
+
+    const updatedByHuman = issue.body + "\n\n人工补充的 Markdown：**保留**\n";
+    issue.body = updatedByHuman;
+    server.delete(announcementId);
+    const second = start();
+    try {
+      second.faux.setResponses([(context) => {
+        assert.deepEqual(JSON.parse(String(context.messages.at(-1)?.content)), { excerpts: [replayAmendment], context: "issue_context" });
+        return exactSuggestion(replayAmendment);
+      }]);
+      await second.receive(followUp);
+      assert.equal(posted[1].message_reference?.message_id, followUpId);
+      assert.match(posted[1].content ?? "", /已更新 GitHub Issue.*原反馈.*补充请求/);
+      assert.ok(issue.body.startsWith(updatedByHuman));
+      assert.doesNotMatch(issue.body, /https:\/\/discord\.com\/channels\//);
+      assert.match(issue.body, /用户要求补充该 Issue 的版本播报背景或来源/);
+      assert.ok(!issue.body.includes(replayAmendment));
+      await second.receive(followUp);
+      assert.equal(posted.length, 2);
+    } finally {
+      await second.close();
+    }
+    assert.deepEqual(requests.map(({ method, url }) => [method, url]), [
+      ["GET", `https://api.github.com/repos/${replayRepo}/releases/tags/v0.11.0`], ["POST", replayIssueApi],
+      ["GET", `${replayIssueApi}/1`], ["GET", `${replayIssueApi}/1`], ["PATCH", `${replayIssueApi}/1`],
+    ]);
+    assert.deepEqual(requests.at(-1)?.body, { body: issue.body });
+    assert.deepEqual({ asks, errors }, { asks: [], errors: [] });
+    assert.deepEqual(schema.all(), durableSchema);
+  });
+}
+
+test("an old receipt can provide a same-author draft but can never authorize an Issue write", async () => {
+  const original: ReplyMessage = {
+    ...botMessage, id: "legacy-feedback", author: { id: "user" }, content: `<@${botId}> ${replayOmission}`,
+    type: MessageType.Reply, reference: { ...botReference, messageId: "original-broadcast" },
+  };
+  const broadcast = { ...botMessage, id: "original-broadcast", content: replayAnnouncement };
+  const receipt: ReplyMessage = {
+    ...botMessage, id: "legacy-receipt", content: replayReceipt, type: MessageType.Reply,
+    reference: { ...botReference, messageId: original.id },
+  };
+  const forgeries = [
+    { ...receipt, id: "wrong-repo", content: replayReceipt.replace("jwu/discord", "other/discord") },
+    { ...receipt, id: "other-person", author: { id: "other" } },
+    { ...receipt, id: "webhook", webhookId: "hook" },
+    { ...receipt, id: "no-chain", reference: null },
+    { ...receipt, id: "number-mismatch", content: replayReceipt.replace("/1", "/2") },
+    { ...receipt, id: "forged-by-bot", content: replayReceipt.replace("/1", "/3") },
+  ];
+  const sources = new Map([original, broadcast, receipt, ...forgeries].map((message) => [message.id, message]));
+  const issueFetch = test.mock.fn(async (): Promise<Response> => assert.fail("legacy receipt should not read or write an Issue"));
+  const { faux, receive, replies, feedback } = feedbackHarness(issueFetch, {
+    subscriptions: new Map([["channel", { repos: [replayRepo], askScope: "scope" }]]),
+    fetchMessage: async (_channel, id) => sources.get(id),
+    reporterOptions: { releaseGitHub: { fetcher: async () => replayReleaseResponse() } },
+  });
+  try {
+    faux.setResponses(Array.from({ length: 6 }, () => exactSuggestion(replayAmendment)));
+    const direct = { type: MessageType.Reply, content: replayAmendment, name: "releases" };
+    const ref = (id: string) => ({ ...botReference, messageId: id });
+    await receive({ ...direct, id: "other-user", author: { id: "different-user", username: "reporter" }, reference: ref(receipt.id) });
+    for (const forged of forgeries) await receive({ ...direct, id: `reply-${forged.id}`, reference: ref(forged.id) });
+    assert.match(replies.find(({ target }) => target === "other-user")?.options.content ?? "", /无法核实/);
+    await receive({ ...direct, id: "same-author", reference: ref(receipt.id) });
+    const draft = replies.at(-1)?.options.content ?? "";
+    assert.match(draft, /无法从现有记录核实.*手动粘贴/);
+    assert.match(draft, /原播报提到的公开发布说明条目涉及.*`next`/);
+    assert.match(draft, /cross-machine peers/);
+    assert.match(draft, /用户指出版本播报缺少变更内容或影响说明.*`hc_send`/);
+    assert.equal(issueFetch.mock.callCount(), 0);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("unavailable release details are reported without copying sensitive source text or inventing details", async () => {
+  const original = { ...botMessage, content: `${replayAnnouncement}\nPassword: fake-announcement-secret` };
+  let body = "";
+  const { faux, receive, replies, feedback } = feedbackHarness(async (_url, request) => {
+    body = JSON.parse(String(request?.body)).body;
+    return Response.json({ number: 1 }, { status: 201 });
+  }, {
+    subscriptions: new Map([["channel", { repos: [replayRepo], askScope: "scope" }]]),
+    fetchMessage: async () => original,
+    reporterOptions: { releaseGitHub: { fetcher: async () => new Response(null, { status: 404 }) } },
+  });
+  try {
+    faux.setResponses([exactSuggestion(replayOmission)]);
+    await receive({ content: replayOmission, type: MessageType.Reply, reference: botReference });
+    assert.equal(body, "");
+    assert.match(replies[0].options.content ?? "", /未能核实该版本的发布说明/);
+    assert.match(replies[0].options.content ?? "", /next 指引/);
+    assert.match(replies[0].options.content ?? "", /GitHub 未建单/);
+    assert.doesNotMatch(replies[0].options.content ?? "", /fake-announcement-secret|cross-machine peers/);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("PATCH rejections and uncertain results do not create replacement Issues or repeat an attempted write on restart", async (context) => {
+  const directory = mkdtempSync(join(tmpdir(), "iori-feedback-patch-"));
+  context.after(() => rmSync(directory, { force: true, recursive: true }));
+  const statePath = join(directory, "ask.messages.sqlite3");
+  const original = { id: "earlier-feedback", content: `<@${botId}> ${suggestion}`, mentions: botMention };
+  const receipt = { ...botMessage, id: "reply-1", content: replayReceipt, type: MessageType.Reply, reference: { ...botReference, messageId: original.id } };
+  const issue = { number: 1, html_url: replayIssueUrl, title: `[用户反馈] ${suggestion}`,
+    body: `内容：\n\n频道：未知频道\n用户：reporter\n反馈：${suggestion}` };
+  const requests: string[] = [];
+  let patchAttempts = 0;
+  const github: typeof fetch = async (url, options) => {
+    const method = options?.method ?? "GET";
+    requests.push(method);
+    if (method === "POST") {
+      assert.equal(url, replayIssueApi);
+      return Response.json(issue, { status: 201 });
+    }
+    assert.equal(url, `${replayIssueApi}/1`);
+    if (method === "GET") return Response.json(issue);
+    assert.equal(method, "PATCH");
+    if (++patchAttempts === 1) return new Response(null, { status: 403 });
+    throw new Error("connection lost after request");
+  };
+  const start = () => feedbackHarness(github, {
+    fetchMessage: async (_channel, id) => id === receipt.id ? receipt : undefined,
+    reporterOptions: { statePath },
+  });
+  const followUps = ["rejected", "unknown"].map((id) => ({ id, content: replayAmendment, type: MessageType.Reply,
+    reference: { ...botReference, messageId: receipt.id } }));
+  const first = start();
+  try {
+    first.faux.setResponses([candidate, ...followUps.map(() => exactSuggestion(replayAmendment))]);
+    await first.receive(original);
+    for (const message of followUps) await first.receive(message);
+    assert.match(first.replies[1].options.content ?? "", /暂时无法更新/);
+    assert.match(first.replies[2].options.content ?? "", /暂时无法确认.*是否已更新/);
+  } finally {
+    first.feedback.close();
+  }
+  const second = start();
+  try {
+    second.faux.setResponses(followUps.map(() => exactSuggestion(replayAmendment)));
+    for (const message of followUps) await second.receive(message);
+    assert.deepEqual(second.replies, []);
+    assert.deepEqual(requests, ["POST", "GET", "GET", "PATCH", "GET", "GET", "PATCH"]);
+  } finally {
+    second.feedback.close();
+  }
+});
+
+test("release evidence removes PR links and prioritizes the requested hc_send and breaking changes", async () => {
+  let issueBody = "";
+  const notePrefix = "- Updated behavior for hc_subagent.".repeat(20);
+  const noteSuffix = "- Unrelated maintenance.".repeat(180);
+  const notes = `${notePrefix}\n- [Pull request example](https://github.com/${replayRepo}/pull/1) has been documented.\n` +
+    replayNotes + `\n${noteSuffix}`;
+  const { faux, receive, replies, feedback } = feedbackHarness(async (_url, request) => {
+    issueBody = JSON.parse(String(request?.body)).body;
+    return Response.json({ number: 1 }, { status: 201 });
+  }, {
+    subscriptions: new Map([["channel", { repos: [replayRepo], askScope: "scope" }]]),
+    fetchMessage: async () => ({ ...botMessage, content: replayAnnouncement }),
+    reporterOptions: { releaseGitHub: { fetcher: async () => replayReleaseResponse(notes) } },
+  });
+  try {
+    faux.setResponses([exactSuggestion(replayOmission)]);
+    await receive({ content: replayOmission, type: MessageType.Reply, reference: botReference });
+    assert.match(issueBody, /Pull request example.*has been documented/);
+    assert.doesNotMatch(issueBody, /pull\/1|\[链接已省略\]/);
+    assert.match(issueBody, /recipient's machine, including cross-machine peers/);
+    assert.match(issueBody, /Breaking change/);
+    assert.match(replies[0].options.content ?? "", /Breaking change/);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("private Release details stay out of the Issue and a missing Release link keeps its verified announcement", async () => {
+  for (const publicRelease of [false, true]) {
+    const withoutLink = `jwu/pi-herdr-agents v0.11.0 发布，补充 next 指引并处理 [PR 42](https://github.com/${replayRepo}/pull/42)。`;
+    const omission = publicRelease ? `${replayOmission} 另有 owner/private v9.8.7 的非公开改动。`
+      : "建议详细解释 owner/private v9.8.7 的非公开改动。";
+    const fetched: string[] = [];
+    let issue: { title: string; body: string } | undefined;
+    const { faux, receive, replies, feedback } = feedbackHarness(async (_url, request) => {
+      issue = JSON.parse(String(request?.body));
+      return Response.json({ number: 1 }, { status: 201 });
+    }, {
+      subscriptions: new Map([["channel", { repos: [replayRepo], askScope: "scope" }]]),
+      fetchMessage: async () => ({ ...botMessage, content: withoutLink }),
+      reporterOptions: { releaseGitHub: { token: "fake-gh-read-value", fetcher: async (url, options) => {
+        fetched.push(String(url));
+        if (publicRelease) return replayReleaseResponse();
+        if (new Headers(options?.headers).has("Authorization")) return replayReleaseResponse("- Restricted release note on secret-workflow.");
+        return new Response(null, { status: 404 });
+      } } },
+    });
+    try {
+      faux.setResponses([exactSuggestion(omission)]);
+      await receive({ content: publicRelease ? omission : `<@${botId}> ${omission}`, type: MessageType.Reply, reference: botReference,
+        mentions: publicRelease ? undefined : botMention });
+      assert.equal(replies.length, 1);
+      assert.match(replies[0].options.content ?? "", /原播报没有提供 Release 链接/);
+      if (publicRelease) {
+        assert.match(replies[0].options.content ?? "", /cross-machine peers/);
+        assert.match(issue?.body ?? "", /原播报提到的公开发布说明条目涉及.*`next`/);
+        assert.doesNotMatch(`${issue?.title}\n${issue?.body}`, /owner\/private|v9\.8\.7|非公开改动/);
+      } else {
+        assert.match(replies[0].options.content ?? "", /Restricted release note/);
+        assert.match(replies[0].options.content ?? "", /GitHub 未建单/);
+        assert.equal(issue, undefined);
+      }
+      assert.equal(fetched.length, publicRelease ? 1 : 2);
+    } finally {
+      feedback.close();
+    }
+  }
+});
+
+test("an explicit Issue body request sent to a receipt never opens a new Issue", async () => {
+  const writes = test.mock.fn(async (): Promise<Response> => assert.fail("receipt must not open a new Issue"));
+  const receipt = { ...botMessage, content: replayReceipt, type: MessageType.Reply,
+    reference: { ...botReference, messageId: "earlier-feedback" } };
+  const { faux, receive, questions, feedback } = feedbackHarness(writes, {
+    fetchMessage: async (_channel, id) => id === receipt.id ? receipt : undefined,
+  });
+  try {
+    const request = "请在这张 Issue 正文写明操作方法。";
+    faux.setResponses([(context) => {
+      assert.equal(JSON.parse(String(context.messages.at(-1)?.content)).context, "issue_context");
+      return exactSuggestion(request);
+    }, (context) => {
+      assert.equal(JSON.parse(String(context.messages.at(-1)?.content)).context, "issue_context");
+      return fauxAssistantMessage('{"suggestion":null}');
+    }]);
+    await receive({ id: "edit", content: `<@${botId}> ${request}`, mentions: botMention, type: MessageType.Reply, reference: botReference });
+    const unrelated = "这项功能好用吗？";
+    await receive({ id: "unrelated", content: `<@${botId}> ${unrelated}`, mentions: botMention, type: MessageType.Reply, reference: botReference });
+    assert.equal(writes.mock.callCount(), 0);
+    assert.deepEqual(questions.map(({ question }) => question), [unrelated]);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("an unreadable explicit Reply falls back to questions without a GitHub write", async () => {
+  const writes = test.mock.fn(async (): Promise<Response> => assert.fail("unexpected unverified write"));
+  const { receive, questions, feedback } = feedbackHarness(writes, { fetchMessage: async () => undefined });
+  try {
+    await receive({ content: `<@${botId}> ${suggestion}`, mentions: botMention, type: MessageType.Reply, reference: botReference });
+    assert.deepEqual(questions.map(({ question }) => question), [suggestion]);
+    assert.equal(writes.mock.callCount(), 0);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("a Release signal from the subscribed bot protects feedback even when the link is malformed", async () => {
+  const writes = test.mock.fn(async (): Promise<Response> => assert.fail("unexpected unverified write"));
+  const announcement = { ...botMessage, content: `发布：https://github.com/${replayRepo}/releases/tag/%ZZ。` };
+  const { faux, receive, replies, questions, feedback } = feedbackHarness(writes, {
+    subscriptions: new Map([["channel", { repos: [replayRepo], askScope: "scope" }]]),
+    fetchMessage: async () => announcement,
+  });
+  try {
+    faux.setResponses([exactSuggestion(replayOmission)]);
+    await receive({ content: `<@${botId}> ${replayOmission}`, mentions: botMention, type: MessageType.Reply, reference: botReference });
+    assert.match(replies[0].options.content ?? "", /未能核实对应的 Release.*GitHub 未建单/);
+    assert.deepEqual(questions, []);
+    assert.equal(writes.mock.callCount(), 0);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("a mixed public and private broadcast shares only selected public Release facts", async () => {
+  const privateText = "owner/private v9.8.7 的未发布权限改动";
+  const announcement = { ...botMessage, content: `${replayAnnouncement}\n${privateText} https://github.com/owner/private/releases/tag/v9.8.7。` };
+  const omission = `v0.11.0 播报没说 hc_send 的重要性。另见 ${privateText}。`;
+  const reads: string[] = [];
+  const writes: { title: string; body: string }[] = [];
+  const { faux, receive, replies, feedback } = feedbackHarness(async (_url, request) => {
+    writes.push(JSON.parse(String(request?.body)));
+    return Response.json({ number: 1 }, { status: 201 });
+  }, {
+    subscriptions: new Map([["channel", { repos: [replayRepo, "owner/private"], askScope: "scope" }]]),
+    fetchMessage: async () => announcement,
+    reporterOptions: { releaseGitHub: { fetcher: async (url) => {
+      reads.push(String(url));
+      return replayReleaseResponse();
+    } } },
+  });
+  try {
+    faux.setResponses([exactSuggestion("v0.11.0 播报没说 hc_send 的重要性。"), exactSuggestion(replayOmission)]);
+    await receive({ id: "choose-public", content: omission.replace(`另见 ${privateText}。`, "另见 owner/private 的未发布权限改动。"),
+      type: MessageType.Reply, reference: botReference });
+    assert.equal(writes.length, 1);
+    assert.deepEqual(reads, [`https://api.github.com/repos/${replayRepo}/releases/tags/v0.11.0`]);
+    assert.match(writes[0].body, /cross-machine peers/);
+    assert.doesNotMatch(JSON.stringify(writes[0]), /owner\/private|v9\.8\.7|未发布权限改动|discord\.com\/channels/);
+    await receive({ id: "ambiguous", content: replayOmission, type: MessageType.Reply, reference: botReference });
+    assert.match(replies.at(-1)?.options.content ?? "", /多个 Release/);
+    assert.equal(writes.length, 1);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("release selection matches complete stable, pre-release, and build tags beside punctuation", () => {
+  const tags = ["v0.11.0", "v0.11.1", "v1.2.3", "v1.2.3-beta.2", "v1.2.3+build.4"];
+  const announcement = { ...botMessage, content: tags.map((tag) => `发布：https://github.com/${replayRepo}/releases/tag/${tag}。`).join("\n") };
+  const releases = announcementReleases(announcement, [replayRepo]);
+  assert.deepEqual(releases.map(({ tag }) => tag), tags);
+  assert.deepEqual(announcementReleases({ ...announcement, content: `${replayReceipt}\n\n${announcement.content}` }, [replayRepo]), []);
+  for (const tag of tags) {
+    for (const punctuation of ["。", ".", ",", "!", "？"]) {
+      assert.equal(selectAnnouncementRelease(releases, `漏报 ${tag}${punctuation}`)?.tag, tag);
+    }
+  }
+  assert.equal(selectAnnouncementRelease(releases, "漏报 v0.11.0 与 v0.11.1。"), undefined);
+});
+
+test("a multi-release broadcast requires a specific version and keeps ordinary replies untouched", async () => {
+  const announcement = { ...botMessage, content: `${replayAnnouncement}\nowner/other v1.2.3 发布 <https://github.com/owner/other/releases/tag/v1.2.3>` };
+  const { faux, receive, replies, questions, feedback } = feedbackHarness(async (): Promise<Response> => assert.fail("ambiguous Issue write"), {
+    subscriptions: new Map([["channel", { repos: [replayRepo, "owner/other"], askScope: "scope" }]]),
+    fetchMessage: async () => announcement,
+  });
+  try {
+    faux.setResponses([exactSuggestion(replayOmission)]);
+    await receive({ content: replayOmission, type: MessageType.Reply, reference: botReference });
+    assert.match(replies[0].options.content ?? "", /多个 Release.*指出.*版本/);
+    assert.deepEqual(questions, []);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("a successful POST reuses its deterministic receipt nonce after a reply failure", async () => {
+  const writes = test.mock.fn<typeof fetch>(async () => Response.json({ number: 1 }, { status: 201 }));
+  const { faux, receive, feedback } = feedbackHarness(writes);
+  const message = { id: "recover-receipt", content: `<@${botId}> ${suggestion}`, mentions: botMention };
+  const options: MessageReplyOptions[] = [];
+  try {
+    faux.setResponses([candidate]);
+    const send = async (part: MessageReplyOptions): Promise<{ id: string }> => {
+      options.push(part);
+      if (options.length === 1) throw new Error("Discord unavailable");
+      return { id: "sent-receipt" };
+    };
+    await assert.rejects(receive(message, undefined, send));
+    await receive(message, undefined, send);
+    await receive(message, undefined, send);
+    assert.equal(writes.mock.callCount(), 1);
+    assert.equal(options.length, 2);
+    assert.equal(options[0].nonce, options[1].nonce);
+    assert.match(String(options[1].nonce), /^[a-f0-9]{20}-0$/);
+    assert.equal(options[1].enforceNonce, true);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("a human edit between Issue reads stops the automatic edit and offers a pasteable draft", async () => {
+  const original = { id: "human-original", content: `<@${botId}> ${suggestion}`, mentions: botMention };
+  const receipt = { ...botMessage, id: "reply-1", content: replayReceipt, type: MessageType.Reply,
+    reference: { ...botReference, messageId: original.id } };
+  let body = `内容：\n\n频道：未知频道\n用户：未知用户\n反馈：${suggestion}`;
+  let reads = 0;
+  const requests: string[] = [];
+  const { faux, receive, replies, feedback } = feedbackHarness(async (url, options) => {
+    const method = options?.method ?? "GET";
+    requests.push(method);
+    if (method === "POST") return new Response(JSON.stringify({ number: 1, body: JSON.parse(String(options?.body)).body }), { status: 201, headers: { "Content-Type": "application/json" } });
+    if (method !== "GET") throw new Error(`Unexpected ${method} ${url}: ${JSON.stringify(options?.body)}`);
+    const result = { number: 1, html_url: replayIssueUrl, body: String(body) };
+    if (++reads === 2) {
+      body += "\n\n第二次读取前的人工编辑**保留**";
+      return new Response(JSON.stringify({ ...result, body: body + "CHANGED" }), { headers: { "Content-Type": "application/json" } });
+    }
+    return Response.json(result);
+  }, {
+    fetchMessage: async (_channel, id) => id === receipt.id ? receipt : undefined,
+  });
+  try {
+    faux.setResponses([candidate, exactSuggestion(replayAmendment)]);
+    await receive(original);
+    await receive({ content: replayAmendment, type: MessageType.Reply, reference: { ...botReference, messageId: receipt.id } });
+    assert.match(replies.at(-1)?.options.content ?? "", /复核时发现 GitHub Issue 正文有变化或无法读取。/);
+    assert.match(replies.at(-1)?.options.content ?? "", /手动粘贴/);
+    assert.equal(body, `内容：\n\n频道：未知频道\n用户：未知用户\n反馈：${suggestion}\n\n第二次读取前的人工编辑**保留**`);
+    assert.deepEqual(requests, ["POST", "GET", "GET"]);
+  } finally {
+    feedback.close();
+  }
+});
+
+test("two verified follow-ups merge one bot supplement and retain a changed human body", async () => {
+  const original = { id: "second-original", content: `<@${botId}> ${suggestion}`, mentions: botMention };
+  const receipt = { ...botMessage, id: "reply-1", content: replayReceipt, type: MessageType.Reply,
+    reference: { ...botReference, messageId: original.id } };
+  let body = `内容：\n\n频道：未知频道\n用户：未知用户\n反馈：${suggestion}`;
+  const requests: string[] = [];
+  const { faux, receive, replies, feedback } = feedbackHarness(async (_url, options) => {
+    const method = options?.method ?? "GET";
+    requests.push(method);
+    if (method === "POST") return Response.json({ number: 1 }, { status: 201 });
+    if (method === "PATCH") {
+      body = JSON.parse(String(options?.body)).body;
+      return Response.json({ number: 1, html_url: replayIssueUrl, body });
+    }
+    return Response.json({ number: 1, html_url: replayIssueUrl, body });
+  }, {
+    fetchMessage: async (_channel, id) => id === receipt.id ? receipt : undefined,
+  });
+  try {
+    faux.setResponses([candidate, exactSuggestion(replayAmendment), exactSuggestion("Issue 也请补上来源。")]);
+    await receive(original);
+    const first = { content: replayAmendment, type: MessageType.Reply, reference: { ...botReference, messageId: receipt.id } };
+    await receive({ ...first, id: "first-amendment" });
+    const firstSupplement = body;
+    assert.equal(body.match(/Discord 反馈补充/g)?.length, 1);
+    const updated = replies.at(-1);
+    assert.ok(updated);
+    assert.match(String(updated.options.nonce), /^[a-f0-9]{20}-0$/);
+    const humanBody = body + "\n\n人工编辑：**请不要覆盖**";
+    body = humanBody;
+    await receive({ ...first, id: "second-amendment", content: "Issue 也请补上来源。" });
+    const firstBlockEnd = firstSupplement.indexOf("<!-- /discord-feedback:");
+    assert.ok(body.includes(firstSupplement.slice(0, firstBlockEnd)), JSON.stringify(body));
+    assert.ok(body.includes(firstSupplement.slice(firstBlockEnd)), JSON.stringify(body));
+    assert.ok(body.endsWith("人工编辑：**请不要覆盖**"));
+    assert.equal(body.match(/Discord 反馈补充/g)?.length, 1);
+    await receive({ ...first, id: "second-amendment", content: "Issue 也请补上来源。" });
+    assert.deepEqual(requests, ["POST", "GET", "GET", "PATCH", "GET", "GET", "PATCH"]);
+  } finally {
+    feedback.close();
   }
 });
 
