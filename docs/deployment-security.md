@@ -10,7 +10,7 @@
 
 ## 容器部署边界
 
-- **单进程运行 Bot 和 Pi Durable。** 服务由同一个 Node.js 进程持有 Discord Token 和模型调用能力。Agent 只能生成文本，应用未给模型注册 Shell、文件或网络工具。GitHub 和 Discord 的操作由 Bot 代码按固定流程执行。
+- **单进程运行 Bot 和 Pi Durable。** 服务由同一个 Node.js 进程持有 Discord Token 和模型调用能力。仓库问答的工具可查询当前频道订阅仓库的 Issue、PR 和 PR 变更文件。Bot 负责验证仓库范围和参数，再向 GitHub 发起请求。应用未给模型注册 Shell、文件或通用网络工具。
 - **只挂载必要资源。** rootless 容器挂载专用配置和 SQLite 状态目录，以及两个受限通信 socket。个人目录、SSH agent、Docker socket 和 Podman socket 都不挂载。若未来接入能执行外部用户代码的 Agent，重新评估进程拆分和独立虚拟机。
 - **由宿主机限制连接。** 容器的 `Network=none` 仅保留回环接口。主机出口只接受 Discord REST、Discord Gateway 和 GitHub API 的 HTTPS 隧道。Magpie socket 只转发查询模型和生成回答的接口。
 
