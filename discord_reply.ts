@@ -113,6 +113,9 @@ export async function fetchReply(
   }
 }
 
+const replyHistoryHops = 8;
+const replyHistoryLimit = 6000;
+
 export async function readReplyHistory(
   message: ReplyMessage,
   botId: string,
@@ -123,8 +126,8 @@ export async function readReplyHistory(
   const history: ReplyHistoryEntry[] = [];
   const visited = new Set([message.id]);
   let current = message;
-  let remaining = 6000;
-  for (let hop = 0; hop < 8 && remaining > 0; hop++) {
+  let remaining = replyHistoryLimit;
+  for (let hop = 0; hop < replyHistoryHops && remaining > 0; hop++) {
     const target = (hop === 0 ? firstReply : undefined) ?? await fetchReply(current, fetchMessage, signal, visited);
     if (!target) break;
     visited.add(target.id);
@@ -139,6 +142,33 @@ export async function readReplyHistory(
     remaining -= content.length;
   }
   return history.reverse();
+}
+
+export async function readFeedbackReply(
+  message: ReplyMessage,
+  botId: string,
+  firstReply: ReplyMessage,
+  fetchMessage: FetchMessage,
+  signal: AbortSignal,
+  isReceipt: (content: string) => unknown,
+) {
+  if (firstReply.id !== replyTargetId(message) || firstReply.channelId !== message.channelId || !isBotReplyTarget(firstReply, botId)) return;
+  const visited = new Set([message.id]);
+  let current = message;
+  let remaining = replyHistoryLimit;
+  for (let hop = 0; hop < replyHistoryHops && remaining > 0 && !signal.aborted; hop++) {
+    const target = hop === 0 ? firstReply : await fetchReply(current, fetchMessage, signal, visited);
+    if (!target || target.system || target.webhookId || visited.has(target.id) || target.content.length > remaining) return;
+    if (!isBotReplyTarget(target, botId)) {
+      if (!target.author.bot && target.author.id === message.author.id && target.reference?.type !== MessageReferenceType.Forward) return target;
+      return;
+    }
+    // A receipt links to a different submission, even if it had the same author.
+    if (isReceipt(target.content)) return;
+    remaining -= target.content.length;
+    visited.add(target.id);
+    current = target;
+  }
 }
 
 const discordReplyLimit = 1900;
