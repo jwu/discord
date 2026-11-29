@@ -1,10 +1,10 @@
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBotModelSettings } from "./bot_models.ts";
-import { readBotSettings } from "./bot_settings.ts";
+import { readBotSettings, readFeedbackSettings } from "./bot_settings.ts";
 import { messageStatePath } from "./discord_mention.ts";
 import { projectChannels } from "./project_channels.ts";
-import { loadProjectPrompts } from "./project_prompts.ts";
+import { loadFeedbackInstructions, loadProjectPrompts } from "./project_prompts.ts";
 
 function statePathIsValid(path: string) {
   return path.startsWith("/state/") && posix.resolve(path).startsWith("/state/") &&
@@ -44,8 +44,10 @@ export async function checkSettings(path: string) {
   const maxAge = Number(env.ANNOUNCEMENT_MAX_AGE_MINUTES ?? "1");
   if (!Number.isSafeInteger(maxAge) || maxAge < 1) throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
 
+  const feedback = readFeedbackSettings(env);
   readBotModelSettings(env);
   loadProjectPrompts();
+  if (feedback) loadFeedbackInstructions();
   return { sharedFeedPath, channels };
 }
 

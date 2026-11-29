@@ -42,6 +42,8 @@ npm start -- ./settings.test.json
 | 可选配置 | 用途 |
 | --- | --- |
 | `GITHUB_TOKEN` | 提高 GitHub 请求额度，或读取凭据有权访问的仓库。频道成员可以通过播报和提问看到该频道订阅的仓库动态。 |
+| `GITHUB_FEEDBACK_TOKEN` | 启用 Bot 改进建议。为反馈目标仓库创建独立于 `GITHUB_TOKEN` 的细粒度个人访问令牌，并授予 **Issues: Read and write**。 |
+| `GITHUB_FEEDBACK_REPO` | 可选的反馈目标仓库，格式为 `owner/repo`，默认使用 Bot 源码仓库 `jwu/discord`。填写时须同时设置 `GITHUB_FEEDBACK_TOKEN`。 |
 | `POLL_INTERVAL_SECONDS` | 频道播报轮询的默认间隔，默认 300 秒。设为 60 到 2147483 之间的 JSON 整数。 |
 | `ANNOUNCEMENT_MAX_AGE_MINUTES` | 播报事件年龄上限，单位为分钟，默认 60。入队时适用于所有类型，即时待发批次在发送结果仍可确定为未送达时也会检查。 |
 | `STATE_PATH` | 播报 SQLite 的基础路径，默认 `github-discord.sqlite3`。每个频道的文件名会加入频道 ID。 |
@@ -79,6 +81,12 @@ npm start -- ./settings.test.json
 在顶层添加 `"DISCORD_ASK_CHANNELS": ["1567006819166068801"]`。列表中的频道 ID 须为字符串，并且和仓库订阅频道分开。要在线程里启用仅问答，请填写父频道 ID，线程会继承父频道配置。Bot 只在消息正文显式 @ 它时答复，回复自带的提醒不会触发。带 @ 的回复可以沿用回复链。仅问答频道支持普通对话，无仓库订阅、GitHub 查询或自动播报。
 
 只使用仅问答频道时，可省略 `DISCORD_CHANNEL_REPOS` 和 `STATE_PATH`。容器部署仍需提供 `/state/` 下的 `DISCORD_ASK_STATE_PATH`。v0.1.1 会拒绝 `DISCORD_ASK_CHANNELS` 字段，请将包含该字段的配置配对支持它的稳定 Release。一键回滚会使用保存的旧镜像与对应配置。
+
+### Bot 改进建议
+
+设置 `GITHUB_FEEDBACK_TOKEN` 后，Bot 会在仓库订阅频道、仅问答频道及其线程收集改进建议。成员在消息正文里显式 @ Bot 后，可以直接写「以后播报把版本号放到第一行就好了」。普通提问继续由问答流程处理，回复自带的提醒不会触发反馈。
+
+识别为改进建议后，Bot 会用 `[用户反馈] ` 加建议摘要作为 Issue 标题，正文列出消息所在的 Discord 频道名、发送者的 Discord 用户名和当前消息中的建议。线程位置显示为 `父频道 / 线程`，缺失或不宜共享的名称会用 `未知父频道` 或 `未知线程` 代替。这些信息会提交到 `jwu/discord`，也可设置 `GITHUB_FEEDBACK_REPO` 指定其他仓库。目标仓库公开时，任何人都可以看到这些信息。分类使用问答模型，只读取当前消息的片段。Bot 会回复 Issue 链接，若未能确认写入结果，则提示查看反馈仓库。同一进程内，同一 Discord 消息最多尝试提交一次。启动和离线配置检查都会验证配置格式与提示词文件。 [默认反馈仓库](https://github.com/jwu/discord/issues) · [反馈分类提示词](prompts/feedback.md)
 
 ### 播报事件
 

@@ -1,11 +1,25 @@
 import { readFileSync } from "node:fs";
 
+const defaultFeedbackRepository = "jwu/discord";
 const stringSettings = new Set([
-  "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "GITHUB_TOKEN",
+  "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "GITHUB_TOKEN", "GITHUB_FEEDBACK_REPO", "GITHUB_FEEDBACK_TOKEN",
   "DISCORD_MODEL_PROVIDER", "DISCORD_ASK_MODEL", "DISCORD_ANNOUNCE_MODEL", "DISCORD_DIGEST_MODEL",
   "OPENAI_API_KEY", "MAGPIE_BASE_URL", "MAGPIE_API_KEY",
   "STATE_PATH", "DISCORD_ASK_STATE_PATH",
 ]);
+
+export function readFeedbackSettings(env: NodeJS.ProcessEnv) {
+  if (env.GITHUB_FEEDBACK_REPO === undefined && env.GITHUB_FEEDBACK_TOKEN === undefined) return;
+  const repo = env.GITHUB_FEEDBACK_REPO?.trim().toLowerCase() ?? defaultFeedbackRepository;
+  if (!/^[a-z0-9-]{1,39}\/[a-z0-9_.-]{1,100}$/.test(repo) || /\/\.{1,2}$/.test(repo)) {
+    throw new Error("GITHUB_FEEDBACK_REPO 必须是有效的 owner/repo");
+  }
+  const token = env.GITHUB_FEEDBACK_TOKEN?.trim();
+  if (!token || !/^[a-z0-9_-]+$/i.test(token) || token === env.GITHUB_TOKEN?.trim()) {
+    throw new Error("GITHUB_FEEDBACK_TOKEN 必须是独立的 GitHub Issues 写入凭据");
+  }
+  return { repo, token };
+}
 
 export function readBotSettings(path: string | undefined) {
   if (path === undefined) return { env: process.env, channelRepos: undefined, askChannels: undefined };

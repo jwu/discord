@@ -1,8 +1,9 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events, GatewayIntentBits, type SendableChannels } from "discord.js";
+import { createFeedbackReporter } from "./bot_feedback.ts";
 import { configureBotModels } from "./bot_models.ts";
 import { logReady } from "./bot_ready.ts";
-import { readBotSettings } from "./bot_settings.ts";
+import { readBotSettings, readFeedbackSettings } from "./bot_settings.ts";
 import { exitAfterCleanup } from "./bot_shutdown.ts";
 import { listenForQuestions, messageStatePath, removeLegacyAskCommand } from "./discord_mention.ts";
 import { createAnnouncementPublisher } from "./discord_publish.ts";
@@ -10,7 +11,7 @@ import { discordText, fetchProjectActivity, openProjectAgent } from "./project_a
 import { projectChannels, type ProjectChannel } from "./project_channels.ts";
 import { openProjectFeed } from "./project_feed.ts";
 import { runProjectPoll } from "./project_poll.ts";
-import { loadProjectPrompts } from "./project_prompts.ts";
+import { loadFeedbackInstructions, loadProjectPrompts } from "./project_prompts.ts";
 
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : "Unknown error";
@@ -39,8 +40,15 @@ async function main() {
     throw new Error("ANNOUNCEMENT_MAX_AGE_MINUTES 必须是正整数");
   }
   const githubToken = env.GITHUB_TOKEN?.trim();
+  const feedbackSettings = readFeedbackSettings(env);
   const prompts = loadProjectPrompts(console.log);
+  const feedbackInstructions = feedbackSettings && loadFeedbackInstructions(console.log);
   const { models, modelRefs } = await configureBotModels(env, fetch, subscriptions.size > 0);
+  const feedback = feedbackSettings && feedbackInstructions
+    ? createFeedbackReporter(feedbackSettings, models, modelRefs.ask, feedbackInstructions, {
+      knownCredentials: [token, githubToken, env.OPENAI_API_KEY, env.MAGPIE_API_KEY],
+    })
+    : undefined;
   const askModel = `模型 ${modelRefs.ask.provider} 问答=${modelRefs.ask.modelId}`;
   console.log(subscriptions.size ? `${askModel} 即时播报=${modelRefs.announce.modelId} 定时汇总=${modelRefs.digest.modelId}` : askModel);
   const statePath = messageStatePath(env.DISCORD_ASK_STATE_PATH || "discord-ask.sqlite3");
@@ -70,6 +78,11 @@ async function main() {
     shutdown: shutdown.signal,
     fetchActivity,
     ask: agent.ask,
+    feedback,
+    onFeedbackDiagnostic: (requestId, code, elapsedMs) => {
+      const duration = elapsedMs === undefined ? "" : ` elapsed_ms=${elapsedMs}`;
+      console.log(`feedback request_id=${requestId} code=${code}${duration}`);
+    },
     onError: (error) => console.error(`项目问答失败 (${errorName(error)})`),
   });
   let questionsDone: Promise<unknown> | undefined;

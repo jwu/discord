@@ -1,12 +1,23 @@
 import { addAbortListener } from "node:events";
 import { ConversationBusy } from "@earendil-works/pi-durable";
-import { ApplicationCommandType, Constants, Events, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
-import { fetchReply, isBotReplyTarget, readReplyHistory, replyTargetId, sendDiscordReply, stripBotMention, untilAborted, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
+import { ApplicationCommandType, Constants, Events, MessageReferenceType, Routes, type Client, type RESTGetAPIChannelMessageResult } from "discord.js";
+import type { createFeedbackReporter, FeedbackDiagnostic } from "./bot_feedback.ts";
+import { feedbackMessage, fetchReply, isBotReplyTarget, readReplyHistory, replyTargetId, sendDiscordReply, stripBotMention, untilAborted, type FeedbackMessage, type FetchMessage, type ReplyMessage, type SendReplyPart } from "./discord_reply.ts";
 import type { openProjectAgent, ProjectSnapshot } from "./project_agent.ts";
 import type { ProjectChannel } from "./project_channels.ts";
 
-type QuestionMessage = ReplyMessage & { guildId: string | null };
-type QuestionChannel = { threadParentId?: string | null; sendTyping(): Promise<unknown>; sendPart: SendReplyPart };
+type QuestionMessage = ReplyMessage & {
+  author: { username?: string };
+  guildId: string | null;
+  mentions?: { users: { has(id: string): boolean } };
+};
+type QuestionChannel = {
+  name?: string;
+  threadParentId?: string | null;
+  threadParentName?: string;
+  sendTyping(): Promise<unknown>;
+  sendPart: SendReplyPart;
+};
 type MentionOptions = {
   guildId: string;
   subscriptions: ReadonlyMap<string, Pick<ProjectChannel, "repos" | "askScope">>;
@@ -14,6 +25,8 @@ type MentionOptions = {
   shutdown: AbortSignal;
   fetchActivity(repos: readonly string[], signal: AbortSignal, limit: number): Promise<ProjectSnapshot>;
   ask: Awaited<ReturnType<typeof openProjectAgent>>["ask"];
+  feedback?: ReturnType<typeof createFeedbackReporter>;
+  onFeedbackDiagnostic?(requestId: string, ...details: Parameters<FeedbackDiagnostic>): void;
   onError(error: unknown): void;
 };
 
@@ -36,10 +49,11 @@ async function confirmCancellation(stop: () => Promise<void>, shutdown: AbortSig
 type PendingQuestion = { verification?: Promise<boolean> };
 
 export function createMentionHandler(
-  { guildId, subscriptions, askChannels, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, onError }:
+  { guildId, subscriptions, askChannels, shutdown, fetchActivity, fetchMessage, findCachedMessage, ask, feedback, onFeedbackDiagnostic, onError }:
     MentionOptions & { fetchMessage: FetchMessage; findCachedMessage?: (channelId: string, messageId: string) => ReplyMessage | undefined },
 ) {
   const pending = new Map<string, PendingQuestion>();
+  const feedbackMessages = new Set<string>();
   return async (message: QuestionMessage, botId: string, channel: QuestionChannel) => {
     if (shutdown.aborted || message.guildId !== guildId || message.system || message.webhookId || message.author.bot || message.author.id === botId) return;
     const channelId = channel.threadParentId === undefined ? message.channelId : channel.threadParentId;
@@ -56,6 +70,19 @@ export function createMentionHandler(
     if (firstReply && !isBotReplyTarget(firstReply, botId)) return;
 
     const question = text.trim();
+    const reportFeedback: FeedbackDiagnostic | undefined = onFeedbackDiagnostic && ((...details) => onFeedbackDiagnostic(message.id, ...details));
+    let feedbackInput: FeedbackMessage | undefined;
+    if (mentioned) {
+      if (!feedback) reportFeedback?.("disabled");
+      else if (!message.mentions?.users.has(botId)) reportFeedback?.("gateway_mention_missing");
+      else if (message.reference?.type === MessageReferenceType.Forward) reportFeedback?.("forwarded");
+      else {
+        const input = feedbackMessage(message.content, botId);
+        if (typeof input === "string") reportFeedback?.(input);
+        else feedbackInput = input;
+      }
+    }
+    if (feedbackInput && feedbackMessages.has(message.id)) return;
     const pendingKey = `${message.channelId}:${message.author.id}`;
     const previous = pending.get(pendingKey);
     const needsVerification = !mentioned && !firstReply;
@@ -67,11 +94,10 @@ export function createMentionHandler(
     };
     let cancellation: Promise<void> | undefined;
     try {
-      const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
-      const historyDeadline = AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
+      const admissionDeadline = AbortSignal.any([shutdown, AbortSignal.timeout(5_000)]);
       if (needsVerification) {
-        firstReply = await fetchReply(message, fetchMessage, historyDeadline, new Set([message.id]));
-        if (!firstReply || !isBotReplyTarget(firstReply, botId) || historyDeadline.aborted) return;
+        firstReply = await fetchReply(message, fetchMessage, admissionDeadline, new Set([message.id]));
+        if (!firstReply || !isBotReplyTarget(firstReply, botId) || admissionDeadline.aborted) return;
       }
 
       if (!question) {
@@ -83,12 +109,12 @@ export function createMentionHandler(
       let blocker = previous ?? pending.get(pendingKey);
       while (blocker && blocker !== slot && blocker.verification) {
         const verification = blocker.verification;
-        if (await untilAborted(historyDeadline, () => verification)) break;
+        if (await untilAborted(admissionDeadline, () => verification)) break;
         blocker = pending.get(pendingKey);
         // A lookup still unverified at the waiter's deadline can no longer reserve the slot.
-        if (historyDeadline.aborted && blocker?.verification) blocker = undefined;
+        if (admissionDeadline.aborted && blocker?.verification) blocker = undefined;
       }
-      if (shutdown.aborted) return;
+      if (shutdown.aborted || (feedbackInput && feedbackMessages.has(message.id))) return;
       if (blocker && blocker !== slot) {
         await sendDiscordReply(channel.sendPart, "上一条问题还在处理中，请稍后再问。", shutdown);
         return;
@@ -106,9 +132,33 @@ export function createMentionHandler(
       };
       const typing = setInterval(() => void sendTyping(), 8_000);
       typing.unref();
-      const stopTyping = addAbortListener(deadline, () => clearInterval(typing));
+      const stopTyping = addAbortListener(shutdown, () => clearInterval(typing));
       void sendTyping();
       try {
+        if (feedback && feedbackInput) {
+          feedbackMessages.add(message.id);
+          let feedbackReply: string | undefined;
+          try {
+            feedbackReply = await feedback({
+              ...feedbackInput,
+              channelName: channel.name,
+              threadParentName: channel.threadParentId === undefined ? undefined : channel.threadParentName ?? null,
+              username: message.author.username,
+            }, shutdown, reportFeedback);
+          } finally {
+            if (!feedbackReply) feedbackMessages.delete(message.id);
+          }
+          if (feedbackReply) {
+            await sendDiscordReply(channel.sendPart, feedbackReply, shutdown);
+            return;
+          }
+          if (shutdown.aborted) return;
+        }
+        const deadline = AbortSignal.any([shutdown, AbortSignal.timeout(90_000)]);
+        const historyDeadline = feedbackInput
+          ? AbortSignal.any([deadline, AbortSignal.timeout(5_000)])
+          : admissionDeadline;
+        using stopTypingAtDeadline = addAbortListener(deadline, () => clearInterval(typing));
         let answer: string;
         try {
           const [mode, replyHistory] = await Promise.all([
@@ -182,10 +232,14 @@ export function listenForQuestions(client: Client, options: MentionOptions) {
   const running = new Set<Promise<void>>();
   client.on(Events.MessageCreate, (message) => {
     const botId = client.user?.id;
+    if (!botId || options.shutdown.aborted || !message.inGuild()) return;
     const channel = message.channel;
-    if (!botId || options.shutdown.aborted || !message.inGuild() || !channel.isSendable()) return;
+    if (!channel.isSendable()) return;
+    const thread = channel.isThread() ? channel : undefined;
     const task = handle(message, botId, {
-      threadParentId: channel.isThread() ? channel.parentId : undefined,
+      name: channel.name,
+      threadParentId: thread?.parentId,
+      threadParentName: thread?.parent?.name,
       sendTyping: () => channel.sendTyping(),
       sendPart: ({ failIfNotExists, ...part }, previousId) => previousId
         ? channel.send({ ...part, reply: { messageReference: previousId, failIfNotExists } })

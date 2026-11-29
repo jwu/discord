@@ -207,10 +207,12 @@ const literals = [
   "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID", "DISCORD_CHANNEL_REPOS", "DISCORD_ASK_CHANNELS", "STATE_PATH", "DISCORD_ASK_STATE_PATH",
   "POLL_INTERVAL_SECONDS", "ANNOUNCEMENT_MAX_AGE_MINUTES", "DISCORD_MODEL_PROVIDER", "DISCORD_ASK_MODEL",
   "DISCORD_ANNOUNCE_MODEL", "DISCORD_DIGEST_MODEL", "OPENAI_API_KEY", "MAGPIE_BASE_URL",
+  "GITHUB_FEEDBACK_REPO", "GITHUB_FEEDBACK_TOKEN",
 ];
 const files = [
   "/app/package.json", "/app/package-lock.json", "/app/check_settings.ts", "/app/project_prompts.ts",
-  "/app/prompts/ask.md", "/app/prompts/ask-general.md", "/app/prompts/announce.md", "/app/prompts/digest.md", "/run/discord-bot/settings.json",
+  "/app/prompts/ask.md", "/app/prompts/ask-general.md", "/app/prompts/announce.md", "/app/prompts/digest.md", "/app/prompts/feedback.md",
+  "/run/discord-bot/settings.json",
 ];
 const directories = [
   ["/app/", "（涉及 /app 下其他文件）"],

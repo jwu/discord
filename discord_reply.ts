@@ -19,6 +19,61 @@ export function stripBotMention(content: string, botId: string) {
   return content.replaceAll(`<@${botId}>`, "").replaceAll(`<@!${botId}>`, "");
 }
 
+const inlineQuotes = /(?<!`)(?<inline>`+)(?!`)[^\r\n]*?(?<!`)\k<inline>(?!`)|“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"]+"|(?<!\p{L})'[^']+'(?!\p{L})/gu;
+
+function maskInlineQuotes(content: string) {
+  return content.replace(inlineQuotes, (quote) => " ".repeat(quote.length));
+}
+
+export type FeedbackMessage = { original: string; excerpts: readonly string[] };
+
+export function feedbackMessage(content: string, botId: string): FeedbackMessage | "no_authored_mention" | "no_authored_excerpt" {
+  const mention = new RegExp(`<@!?${botId}>`, "g");
+  const excerpts: string[] = [];
+  let mentioned = false;
+  function addBlock(block: string) {
+    const quotes = Array.from(block.matchAll(inlineQuotes));
+    function addExcerpt(start: number, end: number) {
+      const excerpt = block.slice(start, end).trim();
+      if (/[\p{L}\p{N}]/u.test(maskInlineQuotes(excerpt))) excerpts.push(excerpt);
+    }
+
+    let start = 0;
+    for (const match of block.matchAll(mention)) {
+      if (match.index < start) continue;
+      const quoted = quotes.find(({ index, 0: quote }) => index <= match.index && match.index < index + quote.length);
+      const escapes = /\\+$/.exec(block.slice(0, match.index))?.[0].length ?? 0;
+      const escaped = escapes % 2 === 1;
+      const end = quoted?.index ?? (escaped ? match.index - 1 : match.index);
+      addExcerpt(start, end);
+      start = quoted ? quoted.index + quoted[0].length : match.index + match[0].length;
+      mentioned ||= !quoted && !escaped;
+    }
+    addExcerpt(start, block.length);
+  }
+
+  const blockQuotes = /^ {0,3}>>>[ \t][\s\S]*|^ {0,3}>[ \t][^\r\n]*/gm;
+  const fencedCode = /^ {0,3}(?<fence>(?<marker>[`~])\k<marker>{2,})[^\r\n]*\r?\n[\s\S]*?(?:^ {0,3}\k<fence>\k<marker>*[ \t]*(?=\r?$)|(?![\s\S]))/gm;
+  const excluded = new RegExp(`${blockQuotes.source}|${fencedCode.source}`, "gm");
+  let start = 0;
+  for (const match of content.matchAll(excluded)) {
+    addBlock(content.slice(start, match.index));
+    start = match.index + match[0].length;
+  }
+  addBlock(content.slice(start));
+  if (!mentioned) return "no_authored_mention";
+  if (!excerpts.length) return "no_authored_excerpt";
+  return { original: content.replace(mention, " "), excerpts };
+}
+
+export function isAuthoredFeedbackExcerpt(excerpt: string, candidate: string) {
+  const authored = maskInlineQuotes(excerpt);
+  for (let start = excerpt.indexOf(candidate); start >= 0; start = excerpt.indexOf(candidate, start + 1)) {
+    if (/[\p{L}\p{N}]/u.test(authored.slice(start, start + candidate.length))) return true;
+  }
+  return false;
+}
+
 export function isBotReplyTarget(message: ReplyMessage, botId: string) {
   return !message.system && !message.webhookId && message.author.id === botId;
 }

@@ -2,6 +2,7 @@
 !Containerfile
 !package.json
 !package-lock.json
+!bot_feedback.ts
 !bot_models.ts
 !bot_ready.ts
 !bot_settings.ts
@@ -25,6 +26,7 @@ prompts/*
 !prompts/ask-general.md
 !prompts/announce.md
 !prompts/digest.md
+!prompts/feedback.md
 !deploy/
 deploy/*
 !deploy/container-entrypoint.sh
