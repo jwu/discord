@@ -385,13 +385,13 @@ function createProjectFeed(db: DatabaseSync, {
     return queued.map(({ repo, event }) => ({ repo, event: JSON.parse(event) as ProjectEvent }));
   }
 
-  // A recovered attempt may contain events from a subscription that has since changed.
-  function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupDetails = false) {
+  // The agent checks for an existing submission before preparing details for a new or interrupted attempt.
+  function summarizeWindow(eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupDetails = true) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
     return summarizeDigest({ channelId, eventType, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupDetails });
   }
 
-  function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupDetails = false) {
+  function summarizeBatch(repo: string, events: ProjectEvent[], batchId: string, attempt: number, signal: AbortSignal, lookupDetails = true) {
     return summarize({ repo, events, batchId, attempt, requestId: summaryRequestId(batchId, attempt), signal, lookupDetails });
   }
 
@@ -429,12 +429,12 @@ function createProjectFeed(db: DatabaseSync, {
         const { id, repo, attempt } = row;
         try {
           const queued = JSON.parse(row.events) as ProjectEvent[];
+          const events = currentAnnouncementEvents(row, queued, oldestEventAt, true);
           const result = await resolve({ kind: "announce", batchId: id, attempt }, row.generation_started_at, waitSignal, deadline,
-            (resumeSignal) => summarizeBatch(repo, queued, id, attempt, resumeSignal));
+            (resumeSignal) => summarizeBatch(repo, queued, id, attempt, resumeSignal, events.length === queued.length));
           if (!result) return;
           recoveryTail.delete(id);
           failed.delete(id);
-          const events = currentAnnouncementEvents(row, queued, oldestEventAt, true);
           if (!events.length) delivered.run(id);
           else if (events.length !== queued.length) {
             deferredGenerations.add(narrowAnnouncement(row, events));
@@ -456,8 +456,9 @@ function createProjectFeed(db: DatabaseSync, {
       try {
         const events = readDigestEvents(window);
         const batchId = digestId(channelId, eventType, events.map(({ event }) => event.id));
+        const lookupDetails = (!includedTypes.size || includedTypes.has(eventType)) && events.every(({ repo }) => subscribedRepos.has(repo));
         const result = await resolve({ kind: "digest", channelId, eventType, events, batchId, attempt }, row.generation_started_at, waitSignal, deadline,
-          (resumeSignal) => summarizeWindow(eventType, events, batchId, attempt, resumeSignal));
+          (resumeSignal) => summarizeWindow(eventType, events, batchId, attempt, resumeSignal, lookupDetails));
         if (!result) return;
         recoveryTail.delete(window);
         failed.delete(window);
@@ -515,7 +516,7 @@ function createProjectFeed(db: DatabaseSync, {
 
   async function generateAnnouncement(id: string, repo: string, events: ProjectEvent[], attempt: number, signal: AbortSignal) {
     startPendingGeneration.run(now(), id);
-    const content = await summarizeBatch(repo, events, id, attempt, signal, true);
+    const content = await summarizeBatch(repo, events, id, attempt, signal);
     if (!content) {
       incrementAttempt.run(id);
       throw new Error("Agent 未返回摘要");
@@ -527,7 +528,7 @@ function createProjectFeed(db: DatabaseSync, {
   async function generateDigest(window: number, eventType: ProjectEvent["type"], events: DigestEvent[], batchId: string, attempt: number, signal: AbortSignal) {
     if (!summarizeDigest) throw new Error("缺少定时汇总摘要处理器");
     startDigestGeneration.run(now(), window);
-    const content = await summarizeWindow(eventType, events, batchId, attempt, signal, true);
+    const content = await summarizeWindow(eventType, events, batchId, attempt, signal);
     if (!content) {
       retryDigest.run(window);
       throw new Error("Agent 未返回摘要");
