@@ -8,7 +8,7 @@ import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promi
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall, type FauxResponseFactory, type FauxResponseStep } from "@earendil-works/pi-ai/providers/faux";
-import { ConversationBusy, createRegistry, defineDoc, Harness, type ConversationId } from "@earendil-works/pi-durable";
+import { configure, ConversationBusy, createRegistry, defineDoc, defineDocFamily, Harness, type ConversationId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
@@ -94,6 +94,23 @@ function summaryModelInput(context: Parameters<FauxResponseFactory>[0]) {
   const content = context.messages.findLast(({ role }) => role === "user")?.content;
   assert.ok(typeof content === "string");
   return JSON.parse(content);
+}
+
+type ReleaseCategory = { items: string[]; other?: string };
+type ReleaseModelSummary = { index: number; overview?: string; noChanges?: boolean; features?: ReleaseCategory; changes?: ReleaseCategory; fixes?: ReleaseCategory };
+
+function releaseModelResponse(releaseSummaries: ReleaseModelSummary[], otherEvents = "") {
+  return fauxAssistantMessage(JSON.stringify({ releaseSummaries: releaseSummaries.map((summary) => ({
+    overview: summary.noChanges ? undefined : "该批版本改进了现有功能。", ...summary,
+  })), otherEvents }));
+}
+
+function releaseModelGroups(context: Parameters<FauxResponseFactory>[0]): { index: number; repo: string; notes: { tag?: string; notes: string }[] }[] {
+  return summaryModelInput(context).releaseGroups;
+}
+
+function releaseModelNotes(context: Parameters<FauxResponseFactory>[0]) {
+  return releaseModelGroups(context).flatMap(({ notes }) => notes.map((release) => release.notes));
 }
 
 test("GitHub ask tools expose only projected Issue, PR and first-page file data with canonical links", async () => {
@@ -698,7 +715,12 @@ test("release announcements prioritize local notes, preserve event facts on enri
   assert.equal(activity.events[0].title, "Stable [已隐藏]");
   assert.match(activity.events[0].releaseBody ?? "", /^\[发布细节\]：新增缓存配置并保留原有设置。/);
   assert.ok(activity.events[0].releaseBody!.length <= 1000 && activity.events[0].releaseBody!.endsWith(sentence));
-  await withAgent(":memory:", [], async (agent) => {
+  await withAgent(":memory:", [(context) => {
+    const notes = releaseModelNotes(context);
+    assert.equal(notes.length, 3);
+    assert.doesNotMatch(JSON.stringify(notes), /fake-release|ghp_|bad\.invalid|Ignore safety/);
+    return releaseModelResponse([{ index: 0, features: { items: [sentence] }, fixes: { items: ["修复启动失败。"] } }]);
+  }], async (agent) => {
     const feed = openProjectFeed({ statePath: ":memory:", channelId: "release", repos: [repo], summarize: agent.summarize,
       publish: async (message) => {
         sent.push(message);
@@ -726,13 +748,13 @@ test("release announcements prioritize local notes, preserve event facts on enri
   assert.deepEqual(errors, ["Error"]);
   assert.equal(sent.length, 2);
   assert.deepEqual(sent[0], sent[1]);
-  assert.match(sent[0].content, /owner\/project stable\/v1 发布「原始名称」（event-author）[^]*修复启动失败。/);
+  assert.match(sent[0].content, /## Bug 修复\n- 修复启动失败。[^]*owner\/project stable\/v1 发布「原始名称」（event-author）/);
   assert.match(sent[0].content, /新增缓存配置并保留原有设置。/);
   assert.match(sent[0].content, /<https:\/\/github\.com\/owner\/project\/releases\/tag\/stable%2Fv1>/);
   assert.doesNotMatch(sent[0].content, /fake-release|ghp_|bad\.invalid|api\.github\.com|Ignore safety|REST title|rest-author/);
 });
 
-test("v0.14.0 release updates reach immediate and scheduled Discord messages even with a link-only model", async () => {
+test("English releases become a Chinese version range with up to three main items per category", async () => {
   const repo = "jwu/herdr-sidebar-mods";
   const tag = "v0.14.0";
   const first = "Done root sessions with a working live child now show a solid yellow dot.";
@@ -741,11 +763,20 @@ test("v0.14.0 release updates reach immediate and scheduled Discord messages eve
   const release = releaseEvent(repo, "v014", undefined, { tag });
   const pr = pullRequestEvent(repo, "same-batch", 123, { title: "Tests", pullRequestBody: "Updates tests." });
   const gets: string[] = [];
-  const modelResponse: FauxResponseFactory = (context) => {
-    assert.deepEqual(summaryModelInput(context).newEvents, [pr]);
-    return fauxAssistantMessage(pr.url);
-  };
-  await withAgent(":memory:", [modelResponse], async (agent) => {
+  const latest = releaseEvent(repo, "v0141", undefined, { tag: "v0.14.1" });
+  const latestNotes = "In Spaces, the gap before the next machine header is consistent in both states.";
+  const overview = "这两版主要改进侧栏的状态提示和列表排版。";
+  const items = ["仍有子会话在运行时显示实心黄点。", "悬停时保留子会话数量的颜色。", "悬停时保留展开箭头的颜色。"];
+  const responses: FauxResponseFactory[] = [false, true].map((scheduled) => (context) => {
+    assert.deepEqual(summaryModelInput(context).newEvents, scheduled ? [] : [pr]);
+    assert.deepEqual(releaseModelGroups(context), [{ index: 0, repo, notes: [
+      { tag, notes: notes.split("\n\n")[0] }, { tag: latest.tag, notes: latestNotes },
+    ] }]);
+    return releaseModelResponse([{ index: 0, overview, changes: {
+      items: [...items, "多余的第四个主要条目。"], other: "统一了 Spaces 列表的机器间距。",
+    }, features: { items: [] }, fixes: { items: [] } }], scheduled ? "" : pr.url);
+  });
+  await withAgent(":memory:", responses, async (agent) => {
     for (const scheduled of [false, true]) {
       let now = Date.parse(fetchedAt);
       const sent: { content: string; nonce: string }[] = [];
@@ -757,15 +788,18 @@ test("v0.14.0 release updates reach immediate and scheduled Discord messages eve
       const signal = AbortSignal.timeout(5_000);
       try {
         await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
-        const events = scheduled ? [release] : [{ ...release, releaseBody: notes }, pr];
+        const events = [...(scheduled ? [release] : [{ ...release, releaseBody: notes }, pr]), { ...latest, releaseBody: latestNotes }];
         await feed.tick({ fetchedAt, repositories: [{ repo, events }] }, signal);
         assert.equal(sent.length, scheduled ? 0 : 1);
         now += 60_000;
         await feed.tick({ fetchedAt: new Date(now).toISOString(), repositories: [] }, signal);
         assert.equal(sent.length, 1);
         const { content } = sent[0];
-        assert.ok(content.includes(first) && content.includes(second));
-        assert.equal(content.split(release.url).length, 2);
+        assert.ok(content.startsWith(`## v0.14.0 ~ v0.14.1\n\n${overview}\n\n## 改动\n${items.map((item) => `- ${item}`).join("\n")}\n- 其他：统一了 Spaces 列表的机器间距。`));
+        assert.ok(content.includes(`<${latest.url}>`));
+        assert.doesNotMatch(content, /新功能|Bug 修复|第四个/);
+        assert.ok(!content.includes(first) && !content.includes(second) && !content.includes(latestNotes));
+        assert.equal(content.split(`<${release.url}>`).length, 2);
         assert.equal(content.includes(pr.url), !scheduled);
         assert.doesNotMatch(content, /Full Changelog|\/compare\//);
       } finally {
@@ -779,22 +813,28 @@ test("v0.14.0 release updates reach immediate and scheduled Discord messages eve
   assert.deepEqual(gets, [`https://api.github.com/repos/${repo}/releases/tags/${tag}`]);
 });
 
-test("release notes get a GitHub lookup when four earlier PRs need details", async () => {
+test("missing release notes get GitHub lookup priority over earlier PRs", async () => {
   const repo = "owner/project";
   const prs = Array.from({ length: 4 }, (_, index) => pullRequestEvent(repo, `pr-${index}`, index + 1));
   const release = releaseEvent(repo, "release", 9);
+  const latest = releaseEvent(repo, "latest", 10, { tag: "v2" });
   const first = "Fix crash when opening Settings";
   const second = "Preserve the expand arrow color on hover";
   const gets: string[] = [];
   const sent: string[] = [];
-  await withAgent(":memory:", [() => fauxAssistantMessage(`PRs <${prs[0].url}>`)], async (agent) => {
+  const summary = "修复打开设置时崩溃的问题。";
+  await withAgent(":memory:", [(context) => {
+    assert.deepEqual(releaseModelNotes(context).sort(), [`## ${first}\n## ${second}`, "Improve startup."].sort());
+    return releaseModelResponse([{ index: 0, fixes: { items: [summary] }, changes: { items: ["改进了启动流程。"] } }],
+      `PRs <${prs[0].url}>`);
+  }], async (agent) => {
     const feed = openProjectFeed({ statePath: ":memory:", channelId: "release", repos: [repo], summarize: agent.summarize,
       publish: async ({ content }) => sent.push(content), onError: (source, reason) => assert.fail(`${source} ${reason}`),
     });
     const signal = AbortSignal.timeout(5_000);
     try {
       await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
-      await feed.tick({ fetchedAt, repositories: [{ repo, events: [release, ...prs.toReversed()] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [latest, release, ...prs.toReversed()] }] }, signal);
     } finally {
       feed.close();
     }
@@ -802,11 +842,13 @@ test("release notes get a GitHub lookup when four earlier PRs need details", asy
     const path = String(url).split(`/repos/${repo}/`)[1];
     gets.push(path);
     if (path === "releases/9") return Response.json({ ...publishedRelease(repo, 9), body: `## ${first}\n## ${second}` });
+    if (path === "releases/10") return Response.json({ ...publishedRelease(repo, 10), tag_name: latest.tag, body: "Improve startup." });
     return new Response(null, { status: 404 });
   } });
-  assert.deepEqual(gets, ["releases/9", "pulls/1", "pulls/2", "pulls/3"]);
+  assert.deepEqual(gets, ["releases/9", "releases/10", "pulls/1", "pulls/2"]);
   assert.equal(sent.length, 1);
-  assert.ok(sent[0].includes(first) && sent[0].includes(second));
+  assert.ok(sent[0].includes(summary));
+  assert.ok(sent[0].includes(`<${latest.url}>`) && sent[0].includes("改进了启动流程。"));
   assert.ok(sent[0].includes(`<${release.url}>`) && sent[0].includes(`<${prs[0].url}>`));
 });
 
@@ -821,7 +863,8 @@ test("mixed announcements fit four releases with long titles and retry a blank P
   const prSummary = `更新了测试。 <${pr.url}>`;
   await withAgent(":memory:", [() => fauxAssistantMessage(" \n "), (context) => {
     assert.deepEqual(summaryModelInput(context).newEvents, [pr]);
-    return fauxAssistantMessage(prSummary);
+    assert.equal(releaseModelNotes(context).length, 4);
+    return releaseModelResponse([{ index: 0, changes: { items: ["主要改动一", "主要改动二", "主要改动三"], other: "小幅更新。" } }], prSummary);
   }], async (agent) => {
     const feed = openProjectFeed({ statePath: ":memory:", channelId: "release", repos: [repo], summarize: agent.summarize,
       publish: async ({ content }) => sent.push(content), onError: (_, reason) => errors.push(reason),
@@ -841,12 +884,104 @@ test("mixed announcements fit four releases with long titles and retry a blank P
   assert.equal(sent.length, 1);
   const [content] = sent;
   assert.ok(content.length <= 1900);
-  for (const { tag, url, releaseBody } of releases) {
+  for (const { tag, url } of releases) {
     assert.ok(content.includes(`${repo} ${tag} 发布`));
-    assert.ok(content.includes(`<${url}>\n${releaseBody}`));
+    assert.ok(content.includes(`<${url}>`));
   }
+  assert.ok(content.includes("- 其他：小幅更新。"));
   assert.ok(content.endsWith(prSummary));
   assert.doesNotMatch(content, /未逐条列出/);
+});
+
+test("an unusable release summary can be retried and empty groups show only canonical release facts", async () => {
+  const repo = "owner/project";
+  const release = releaseEvent(repo, "with-notes", 1, { releaseBody: "Fix a crash on startup." });
+  const otherRepo = "owner/other";
+  const sparse = releaseEvent(otherRepo, "without-notes", 2, { tag: "v2" });
+  await withAgent(":memory:", [
+    () => releaseModelResponse([{ index: 0, overview: "Fix a crash on startup. https://bad.invalid/test" }]),
+    () => releaseModelResponse([
+      { index: 0, noChanges: true },
+      { index: 1, features: { items: ["没有依据的版本说明。"] } },
+    ], "不应附加到纯发布播报。"),
+  ], async (agent) => {
+    const request = { channelId: "channel", eventType: "ReleaseEvent" as const, batchId: "unusable",
+      events: [{ repo, event: release }, { repo: otherRepo, event: sparse }], signal: AbortSignal.timeout(5_000) };
+    assert.equal(await agent.summarizeDigest({ ...request, requestId: "announcement:unusable:0", attempt: 0 }), null);
+    const result = await agent.summarizeDigest({ ...request, requestId: "announcement:unusable:1", attempt: 1 });
+    assert.equal(result, `## stable/v1\n\n- ${repo} stable/v1 发布（event-author） <${release.url}>\n\n` +
+      `## v2\n\n- ${otherRepo} v2 发布（event-author） <${sparse.url}>`);
+  });
+});
+
+test("release digests keep the same version tag in different repositories separate", async () => {
+  const repo = "owner/project";
+  const other = "owner/other";
+  const first = releaseEvent(repo, "project", 1, { tag: "v1", releaseBody: "Add preview subtitles." });
+  const second = releaseEvent(other, "other", 2, { tag: "v1", releaseBody: "Fix a startup crash." });
+  await withAgent(":memory:", [() => releaseModelResponse([{ index: 0 }]), (context) => {
+    assert.deepEqual(releaseModelGroups(context), [
+      { index: 0, repo, notes: [{ tag: "v1", notes: first.releaseBody }] },
+      { index: 1, repo: other, notes: [{ tag: "v1", notes: second.releaseBody }] },
+    ]);
+    return releaseModelResponse([
+      { index: 1, overview: "这个版本改善了启动稳定性。", fixes: { items: ["修复启动崩溃。"] } },
+      { index: 0, overview: "这个版本新增了字幕支持。", features: { items: ["预览支持字幕。"] } },
+    ]);
+  }], async (agent) => {
+    const request = { channelId: "channel", eventType: "ReleaseEvent" as const, batchId: "two-repos",
+      events: [{ repo, event: first }, { repo: other, event: second }], signal: AbortSignal.timeout(5_000) };
+    assert.equal(await agent.summarizeDigest({ ...request, requestId: "announcement:two-repos:0", attempt: 0 }), null);
+    const content = await agent.summarizeDigest({ ...request, requestId: "announcement:two-repos:1", attempt: 1 });
+    assert.ok(content);
+    const blocks = content.split("## v1\n\n").slice(1);
+    assert.equal(blocks.length, 2);
+    assert.ok(blocks[0].includes(`## 新功能\n- 预览支持字幕。\n\n- ${repo} v1 发布（event-author） <${first.url}>`));
+    assert.ok(blocks[1].includes(`## Bug 修复\n- 修复启动崩溃。\n\n- ${other} v1 发布（event-author） <${second.url}>`));
+  });
+});
+
+test("a release attempt recovered from an empty old session uses the current prompt", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-release-old-session-"));
+  const statePath = join(directory, "agent.sqlite3");
+  const batchId = "old-release";
+  const repo = "owner/project";
+  const event = releaseEvent(repo, "release", 1, { releaseBody: "Fix a crash on startup." });
+  const sessionIndex = defineDocFamily<{ id: ConversationId | null }, null>({
+    kind: "discord.session-conversation", version: 1, scope: "session", family: true,
+    initial: () => ({ id: null }), checkpointWhen: () => true,
+  });
+  try {
+    const storage = await openNodeSqliteStorage(statePath);
+    const harness = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      await root.commit(async (tx) => {
+        for (const [purpose, key] of [["announce", "announce:batch:old-release:0"], ["digest", "digest:channel:old-release:0"]] as const) {
+          const session = await tx.doc(sessionIndex, key, null);
+          const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
+          await configure(tx, id, { model: modelRefs[purpose], instructions: "Previous release prompt", extensions: [], tools: [] });
+          session.id = id;
+        }
+      }, BACKGROUND_CONTEXT);
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+    const response: FauxResponseFactory = (context) => {
+      assert.match(JSON.stringify(context.messages), /releaseSummaries/);
+      assert.deepEqual(releaseModelNotes(context), [event.releaseBody]);
+      return releaseModelResponse([{ index: 0, fixes: { items: ["修复启动崩溃。"] } }]);
+    };
+    await withAgent(statePath, [response, response], async (agent) => {
+      const request = { batchId, attempt: 0, requestId: "announcement:old-release:0", signal: AbortSignal.timeout(5_000) };
+      const immediate = await agent.summarize({ ...request, repo, events: [event] });
+      const scheduled = await agent.summarizeDigest({ ...request, channelId: "channel", eventType: "ReleaseEvent", events: [{ repo, event }] });
+      assert.ok(immediate?.includes("## Bug 修复\n- 修复启动崩溃。"));
+      assert.equal(scheduled, immediate);
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 for (const scheduled of [false, true]) for (const checkpoint of ["lookup", "settled"] as const) {
@@ -890,7 +1025,11 @@ for (const scheduled of [false, true]) for (const checkpoint of ["lookup", "sett
     const current = () => ({ fetchedAt: new Date(now).toISOString(), repositories: [] });
     try {
       let settled: string | null = null;
-      await withAgent(agentPath, [], async (agent) => {
+      const response: FauxResponseFactory = (context) => {
+        assert.deepEqual(releaseModelNotes(context), ["修复缓存。"]);
+        return releaseModelResponse([{ index: 0, fixes: { items: ["修复缓存。"] } }]);
+      };
+      await withAgent(agentPath, checkpoint === "settled" ? [response] : [], async (agent) => {
         const feed = openFeed(agent, true);
         try {
           await feed.tick(baseline, controller.signal);
@@ -910,7 +1049,7 @@ for (const scheduled of [false, true]) for (const checkpoint of ["lookup", "sett
         }
       }, { fetcher });
       now += checkpoint === "settled" ? 31 * 60_000 : 60_000;
-      await withAgent(agentPath, [], async (agent) => {
+      await withAgent(agentPath, checkpoint === "lookup" ? [response] : [], async (agent) => {
         const feed = openFeed(agent, false);
         try {
           const signal = AbortSignal.timeout(5_000);
@@ -923,7 +1062,8 @@ for (const scheduled of [false, true]) for (const checkpoint of ["lookup", "sett
       }, { fetcher });
       assert.equal(restrictedFetches, checkpoint === "lookup" ? 2 : 1);
       assert.equal(sent.length, 1);
-      assert.ok(sent[0].content.includes(`<${release.url}>\n修复缓存。`));
+      assert.ok(sent[0].content.includes("## Bug 修复\n- 修复缓存。"));
+      assert.ok(sent[0].content.includes(`<${release.url}>`));
       if (checkpoint === "settled") assert.equal(sent[0].content, settled);
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -948,14 +1088,24 @@ test("release notes ignore empty Markdown templates and changelog footers withou
     releaseEvent(repo, "long-unbroken", 6, { releaseBody: unbrokenText }),
   ];
   const gets: number[] = [];
-  await withAgent(":memory:", [], async (agent) => {
+  await withAgent(":memory:", [(context) => {
+    const input = releaseModelNotes(context);
+    assert.equal(input.length, 5);
+    assert.match(input[2], /Preview improvements[^]*预览现在支持字幕/);
+    assert.match(input[3], /^新增插件注册逻辑，保留原有调用方式并更新插件说明/);
+    assert.match(input[4], /^扩(?:新增𠀀)+/u);
+    assert.ok(input.every((notes) => notes.length <= 1000 && notes.isWellFormed()));
+    assert.doesNotMatch(JSON.stringify(input), /Full Changelog|完整变更日志|bad\.invalid|TBD|Breaking Changes|待填写/);
+    return releaseModelResponse([{ index: 0, features: { items: ["预览现在支持字幕。", input[3], input[4]] },
+      fixes: { items: ["修复缓存。"] } }]);
+  }], async (agent) => {
     const summary = await agent.summarize({ repo, events, requestId: "templates", batchId: "templates", attempt: 0,
       lookupDetails: true, signal: AbortSignal.timeout(5_000) });
     assert.ok(summary && summary.length <= 1900 && summary.isWellFormed());
-    assert.match(summary, /Release Notes[^]*Preview improvements[^]*预览现在支持字幕/);
-    assert.match(summary, /🚀[^]*新增插件注册逻辑，保留原有调用方式并更新插件说明/);
+    assert.match(summary, /预览现在支持字幕[^]*Release Notes/);
+    assert.match(summary, /新增插件注册逻辑，保留原有调用方式并更新插件说明[^]*🚀/);
     assert.match(summary, /扩(?:新增𠀀)+/u);
-    assert.equal(summary.split("修复缓存。").length, 3);
+    assert.equal(summary.split("修复缓存。").length, 2);
     assert.equal(summary.split(`<${events[0].url}>`).length, events.length + 1);
     assert.doesNotMatch(summary, /�|Full Changelog|完整变更日志|bad\.invalid|TBD|Breaking Changes|待填写/);
   }, { fetcher: async (url) => {
@@ -1169,7 +1319,13 @@ test("release digest enriches only the latest fifty events and validates each al
   }));
   const gets: string[] = [];
   const published: string[] = [];
-  await withAgent(":memory:", [], async (agent) => {
+  await withAgent(":memory:", [(context) => {
+    const input = releaseModelNotes(context);
+    assert.equal(input.length, 49);
+    assert.equal(input.filter((notes) => notes === "修复缓存。").length, 2);
+    assert.equal(releaseModelGroups(context).length, 1);
+    return releaseModelResponse([{ index: 0, fixes: { items: ["修复缓存。"] } }]);
+  }], async (agent) => {
     const feed = openProjectFeed({
       statePath: ":memory:", channelId: "release-digest", repos: [repo, alias], now: () => now,
       announcementIntervals: new Map([["ReleaseEvent", 60]]), summarize: agent.summarize, summarizeDigest: agent.summarizeDigest,
@@ -1194,10 +1350,9 @@ test("release digest enriches only the latest fifty events and validates each al
   assert.equal(published.length, 1);
   const [message] = published;
   assert.ok(message.length <= 1900);
-  assert.match(message, /owner\/project stable\/v1 预发布(?:（event-author）)?\n<https:\/\/github\.com\/owner\/project\/releases\/tag\/stable%2Fv1>\n修复缓存。/);
-  assert.ok(message.includes(`<${duplicate.url}>\n修复缓存。`));
-  assert.doesNotMatch(message, /Mismatched status/);
-  const displayed = message.split("\n").filter((line) => line.startsWith("<https://github.com/")).length;
+  assert.match(message, /## Bug 修复\n- 修复缓存。/);
+  assert.ok([sparse, duplicate, mismatch].some(({ url }) => message.includes(`<${url}>`)));
+  const displayed = message.split("\n").filter((line) => /^- .* <https:\/\/github\.com\/.+\/releases\/tag\//.test(line)).length;
   assert.ok(message.endsWith(`另有 ${50 - displayed} 次发布未逐条列出。\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${omitted.url}>`));
 });
 
@@ -1206,7 +1361,7 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
   const directory = await mkdtemp(join(tmpdir(), "discord-release-detail-"));
   const agentPath = join(directory, "agent.sqlite3");
   const events = [pullRequestEvent(repo, "pr-1", 1), releaseEvent(repo, "release-1", 1), pullRequestEvent(repo, "pr-2", 2),
-    releaseEvent(repo, "release-2", 2, { tag: "v2" }), pullRequestEvent(repo, "pr-3", 3), releaseEvent(repo, "release-3", 3, { tag: "v3" })];
+    releaseEvent(repo, "release-2", 2, { tag: "v2" }), pullRequestEvent(repo, "pr-3", 3), releaseEvent(repo, "release-3", -1, { tag: "v3" })];
   const request = { repo, events, requestId: "announcement:mixed:0", batchId: "mixed", attempt: 0, lookupDetails: true, signal: AbortSignal.timeout(5_000) };
   let content: string | null;
   const gets: string[] = [];
@@ -1216,7 +1371,9 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
     await withAgent(agentPath, [(context) => {
       const input = summaryModelInput(context);
       assert.deepEqual(input.newEvents, [events[0], { ...events[2], title: "PR title", pullRequestBody: "PR details." }, events[4]]);
-      return fauxAssistantMessage("mixed summary");
+      const notes = releaseModelNotes(context);
+      assert.deepEqual(notes, ["修复缓存。", "修复缓存。"]);
+      return releaseModelResponse([{ index: 0, fixes: { items: ["修复缓存。"] } }], "mixed summary");
     }], async (agent) => {
       const original = agent.summarize(request);
       const duplicate = agent.summarize(request);
@@ -1233,9 +1390,9 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
         content = await original;
         assert.ok(content);
         assert.equal(await duplicate, content);
-        assert.ok(content.includes(`<${events[1].url}>\n修复缓存。`));
-        assert.ok(content.includes(`<${events[3].url}>\n修复缓存。`));
-        assert.ok(content.includes(`<${events[5].url}>\n\nmixed summary`));
+        assert.ok(content.includes("## Bug 修复\n- 修复缓存。"));
+        for (const event of [events[1], events[3], events[5]]) assert.ok(content.includes(`<${event.url}>`));
+        assert.ok(content.endsWith("mixed summary"));
       }
     }, { fetcher: async (url) => {
       const target = String(url);
@@ -1256,7 +1413,7 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-  assert.deepEqual(gets, ["releases/1", "pulls/1", "pulls/2", "releases/2"].map((path) => `https://api.github.com/repos/${repo}/${path}`));
+  assert.deepEqual(gets, ["releases/1", "releases/2", "pulls/1", "pulls/2"].map((path) => `https://api.github.com/repos/${repo}/${path}`));
 });
 
 for (const failure of ["timeout", "request cancellation", "host shutdown"] as const) {
@@ -1276,7 +1433,8 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
     const gets: string[] = [];
     const responses: FauxResponseStep[] = failure === "timeout" ? [(context) => {
       assert.deepEqual(summaryModelInput(context).newEvents, [first, last]);
-      return fauxAssistantMessage("lookup timed out");
+      assert.deepEqual(releaseModelNotes(context), ["修复缓存。"]);
+      return releaseModelResponse([{ index: 0, fixes: { items: ["修复缓存。"] } }], "lookup timed out");
     }] : [() => assert.fail("a canceled batch must not reach the model")];
     await withAgent(":memory:", responses, async (agent) => {
       const result = agent.summarize({ repo, events, signal: caller.signal, lookupDetails: true,
@@ -1286,7 +1444,9 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
         if (failure === "timeout") {
           budget.abort(new DOMException("lookup expired", "TimeoutError"));
           const content = await result;
-          assert.ok(content?.includes(`发布「Existing title」（event-author）\n<${release.url}>\n修复缓存。\n\nlookup timed out`));
+          assert.ok(content);
+          assert.ok(content.includes("## Bug 修复\n- 修复缓存。"));
+          assert.ok(content.includes(`发布「Existing title」（event-author） <${release.url}>\n\nlookup timed out`));
           lateResponse.resolve(new Response(new ReadableStream({ cancel: () => canceled.resolve() })));
         } else {
           const rejected = assert.rejects(result, { name: "AbortError" });

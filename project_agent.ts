@@ -106,6 +106,10 @@ type ReleaseLookup = { kind: "release"; repository: string; id?: number; targets
 
 type ReleaseBlock = { label: string; url: string; attribution: string; notes: string };
 const ReleaseSummaryEntry = defineEntry<ReleaseBlock[]>("discord.release-summary");
+type GroupedRelease = ReleaseBlock & { tag?: string; at?: string };
+type ReleaseGroup = { repo: string; releases: GroupedRelease[] };
+const ReleaseGroupsEntry = defineEntry<{ groups: ReleaseGroup[]; hasOtherEvents: boolean }>("discord.release-groups");
+const releaseSections = [["features", "新功能"], ["changes", "改动"], ["fixes", "Bug 修复"]] as const;
 
 function detailPrefix(value: string, limit: number) {
   const input = value.slice(0, limit);
@@ -247,9 +251,8 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
   const missing = lookup ? [...lookups].filter(([, details]) =>
     details.kind === "release" || !details.title || !details.pullRequestBody) : [];
   if (missing.length) {
-    // Give pending release notes the first request, then keep the rest in event order.
-    const firstRelease = missing.findIndex(([, details]) => details.kind === "release");
-    if (firstRelease > 0) missing.unshift(...missing.splice(firstRelease, 1));
+    // Fill the shared budget with missing release notes first, preserving order within each kind.
+    missing.sort(([, a], [, b]) => Number(b.kind === "release") - Number(a.kind === "release"));
     const deadline = performance.now() + detailLookupMs;
     const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(detailLookupMs)]);
     const context = withAbortSignal(lookupSignal, BACKGROUND_CONTEXT);
@@ -340,9 +343,7 @@ function releaseBlock(repo: string, event: ProjectEvent): ReleaseBlock {
   const verb = event.action === "prereleased" || event.releasePrerelease ? "预发布" : "发布";
   const name = title && title !== tag ? `「${escapeReleaseMarkdown(title.replace(/\s+/g, " "))}」` : "";
   const source = actor && /^[a-z\d-]+(?:\[bot\])?$/i.test(actor) ? `（${escapeReleaseMarkdown(actor)}）` : "";
-  const notes = releaseBody?.split("\n").filter((line) => releaseNoteKind(line) === "detail")
-    .map((line) => line.replace(/^ {0,3}#{1,6}[\t ]+(.+?)(?:[\t ]+#+[\t ]*)?$/, "$1")).join("\n") ?? "";
-  return { label: `${version} ${verb}`, url, attribution: name + source, notes: escapeReleaseMarkdown(notes) };
+  return { label: `${version} ${verb}`, url, attribution: name + source, notes: releaseBody ?? "" };
 }
 
 function releaseMessage(releases: ReleaseBlock[], model: string, footer: string) {
@@ -384,34 +385,160 @@ function releaseMessage(releases: ReleaseBlock[], model: string, footer: string)
 
 function summaryDraft(requestId: string, input: AnnouncementInput | DigestInput): SubmissionDraft {
   const events = "repository" in input ? input.newEvents.map((event) => ({ repo: input.repository, event })) : input.newEvents;
-  const releases: ReleaseBlock[] = [];
+  const byRepository = new Map<string, ReleaseGroup>();
   const others = events.filter(({ repo, event }) => {
     const tag = event.tag;
     if (event.type !== "ReleaseEvent" || !isReleaseAnnouncement(event.action) || !githubRepository(repo) || (tag && !validReleaseTag(tag))) return true;
     const url = `https://github.com/${repo}${tag ? `/releases/tag/${encodeURIComponent(tag)}` : ""}`;
     if (event.url !== url) return true;
-    releases.push(releaseBlock(repo, event));
+    const key = repo.toLowerCase();
+    let group = byRepository.get(key);
+    if (!group) {
+      group = { repo, releases: [] };
+      byRepository.set(key, group);
+    }
+    group.releases.push({ ...releaseBlock(repo, event), tag, at: event.at });
     return false;
   });
-  const entry = releases.length ? { kind: ReleaseSummaryEntry.kind, data: releases } : undefined;
+  const groups = [...byRepository.values()];
+  for (const { releases } of groups) {
+    const timestamp = ({ at }: GroupedRelease) => Date.parse(at ?? "") || 0;
+    releases.sort((a, b) => (timestamp(a) - timestamp(b)) ||
+      (a.tag ?? "").localeCompare(b.tag ?? "", "en", { numeric: true }));
+  }
+  const releaseGroups = groups.flatMap(({ repo, releases }, index) => {
+    const notes = releases.flatMap((release) => release.notes ? [{ tag: release.tag, notes: release.notes }] : []);
+    return notes.length ? [{ index, repo, notes }] : [];
+  });
+  const releaseInput = releaseGroups.length ? { releaseGroups } : undefined;
+  const entry = groups.length ? { kind: ReleaseGroupsEntry.kind, data: { groups, hasOtherEvents: others.length > 0 } } : undefined;
   // Keep the prepared releases with the submission so both recovery paths use the same notes.
-  if (entry && !others.length) return { type: "write", requestId, entry };
-  const modelEvents = (entry ? others : events).map(({ repo, event }) => {
+  if (entry && !releaseInput && !others.length) return { type: "write", requestId, entry };
+  const modelEvents = others.map(({ repo, event }) => {
     const { releasePrerelease: _internal, ...projected } = event;
     return { repo, event: projected };
   });
-  const modelInput = "repository" in input ? { ...input, newEvents: modelEvents.map(({ event }) => event) } : { ...input, newEvents: modelEvents };
+  const modelInput = "repository" in input
+    ? { ...input, newEvents: modelEvents.map(({ event }) => event), ...releaseInput }
+    : { ...input, newEvents: modelEvents, ...releaseInput };
   return { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(modelInput), entry };
+}
+
+function releaseSummaryLine(value: unknown, limit: number) {
+  const text = releaseText(value, "body")?.replace(/\bwww\.[^\s<>]+/gi, "").replace(/\s+/g, " ").trim();
+  if (text && /\p{Script=Han}/u.test(text.replace(/\[(?:链接已省略|已隐藏)\]/g, ""))) {
+    return discordText(escapeReleaseMarkdown(text), limit);
+  }
+}
+
+function releaseGroupDetails(summary?: Record<string, unknown>) {
+  const details: string[] = [];
+  const overview = releaseSummaryLine(summary?.overview, 170);
+  if (!overview) return summary?.noChanges === true ? [] : undefined;
+  details.push(overview);
+  for (const [key, title] of releaseSections) {
+    const category = record(summary?.[key]);
+    const items = Array.isArray(category?.items) ? category.items.flatMap((item) => releaseSummaryLine(item, 72) ?? []) : [];
+    const top = [...new Set(items)].slice(0, 3);
+    const other = releaseSummaryLine(category?.other, 100);
+    if (other && !top.includes(other)) top.push(`其他：${other}`);
+    if (top.length) details.push(`## ${title}\n${top.map((line) => `- ${line}`).join("\n")}`);
+  }
+  return details;
+}
+
+function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup[]; hasOtherEvents: boolean },
+  content: string, footer: string) {
+  let output: Record<string, unknown> | undefined;
+  try {
+    output = record(JSON.parse(content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1")));
+  } catch {
+    // A malformed answer cannot supply release notes.
+  }
+  const hasReleaseNotes = groups.some(({ releases }) => releases.some(({ notes }) => notes));
+  const otherEvents = hasReleaseNotes ? readString(output?.otherEvents)?.trim() ?? "" : content;
+  if (hasOtherEvents && !otherEvents) return null;
+
+  const summaries = new Map<number, string[]>();
+  if (Array.isArray(output?.releaseSummaries)) {
+    for (const item of output.releaseSummaries) {
+      const summary = record(item);
+      const index = readNumber(summary?.index);
+      if (summary && index !== undefined && groups[index]?.releases.some(({ notes }) => notes) && !summaries.has(index)) {
+        const details = releaseGroupDetails(summary);
+        if (details) summaries.set(index, details);
+      }
+    }
+  }
+
+  if (groups.some(({ releases }, index) => releases.some(({ notes }) => notes) && !summaries.has(index))) return null;
+
+  const otherReserve = hasOtherEvents ? Math.min(otherEvents.length, 400) + 2 : 0;
+  const limit = discordMessageLimit - footer.length - otherReserve;
+  const blocks = groups.map(({ repo, releases }, index) => {
+    const tags = [...new Set(releases.flatMap(({ tag }) => tag ? [escapeReleaseMarkdown(tag)] : []))];
+    const range = tags.length > 1 ? `${tags[0]} ~ ${tags.at(-1)}` : tags[0] ?? `${repo} 发布`;
+    const header = `## ${range}`;
+    const sources = releases.map(({ label, attribution, url }) => `- ${label}${attribution} <${url}>`);
+    return { header, sources, details: summaries.get(index) ?? [] };
+  });
+  const omitted = (count: number) => `另有 ${count} 个仓库的发布未列出。`;
+  const sourceNotice = (count: number) => `另有 ${count} 次发布未逐条列出。`;
+  const noticeLength = (count: number) => count > 0 ? sourceNotice(count).length + 1 : 0;
+  const minimum = ({ header, sources }: (typeof blocks)[number]) => header.length + sources[0].length + 4 + noticeLength(sources.length - 1);
+  let remaining = limit + 2;
+  if (blocks.reduce((total, block) => total + minimum(block), 0) > remaining) remaining -= omitted(blocks.length).length + 2;
+  const selected = blocks.filter((block) => {
+    const length = minimum(block);
+    if (length > remaining) return false;
+    remaining -= length;
+    return true;
+  });
+  const sections = selected.map(({ header, sources, details }, index) => {
+    const reservedNotice = noticeLength(sources.length - 1);
+    const budget = Math.floor(remaining / (selected.length - index));
+    let used = 0;
+    function fits(text: string, separator: number) {
+      const length = text.length + separator;
+      if (used + length > budget) return false;
+      used += length;
+      return true;
+    }
+    const body = details.filter((detail) => fits(detail, 2));
+    const [first, ...rest] = sources;
+    const allSourcesFit = rest.reduce((total, source) => total + source.length + 1, used) <= budget + reservedNotice;
+    if (allSourcesFit) used -= reservedNotice;
+    const last = rest.pop();
+    const lastFits = last && fits(last, 1);
+    const links = [first, ...rest.filter((source) => fits(source, 1))];
+    if (lastFits) links.push(last);
+    const missing = sources.length - links.length;
+    if (missing) {
+      links.push(sourceNotice(missing));
+      used += noticeLength(missing) - reservedNotice;
+    }
+    remaining -= used;
+    return [header, ...body, links.join("\n")].join("\n\n");
+  });
+  if (selected.length < blocks.length) sections.push(omitted(blocks.length - selected.length));
+  const body = sections.join("\n\n");
+  const other = hasOtherEvents ? discordText(otherEvents, discordMessageLimit - footer.length - body.length - 2) : "";
+  return [body, other].filter(Boolean).join("\n\n") + footer;
 }
 
 async function summaryText(tx: Tx, result: SubmissionRecord, footer?: string) {
   if (result.status !== "done" || result.type === "continue") return null;
   const release = await tx.entry(ReleaseSummaryEntry, result.entry);
-  if (result.type === "write") return release ? releaseMessage(release.data, "", footer ?? "") : null;
+  const releaseGroups = await tx.entry(ReleaseGroupsEntry, result.entry);
+  if (result.type === "write") {
+    if (releaseGroups) return renderReleaseSummary(releaseGroups.data, "", footer ?? "");
+    return release ? releaseMessage(release.data, "", footer ?? "") : null;
+  }
   const entry = await tx.entry(AssistantEntry, result.answer);
   const message = entry?.model?.[0];
-  if (message?.role !== "assistant") return null;
-  const content = message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim();
+  const content = message?.role === "assistant"
+    ? message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() : "";
+  if (releaseGroups) return renderReleaseSummary(releaseGroups.data, content, footer ?? "");
   if (!content) return null;
   if (release) return releaseMessage(release.data, content, footer ?? "");
   return footer === undefined ? content : discordText(content, discordMessageLimit - footer.length) + footer;
@@ -487,8 +614,6 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         console.warn(`Pi Durable 旧会话索引指向不存在的会话 (${sessionKey})`);
       }
       const { id } = await tx.createConversation({ ownership: { kind: "ownerless" } });
-      // A reattached batch keeps the configuration stored with its attempt.
-      if (!ask) await configure(tx, id, configuration);
       session.id = id;
       return id;
     }, context);
@@ -534,7 +659,15 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
             if (existingId !== undefined) return existingId;
             const value = await input();
             signal.throwIfAborted();
-            return (await conversation.submit(summaryDraft(requestId, value), context)).id;
+            return conversation.commit(async (tx) => {
+              const existing = await tx.submissionByRequest(id, requestId);
+              if (existing) return existing.id;
+              const submissionId = await conversation.admit(tx, summaryDraft(requestId, value));
+              // An empty session recovered after an upgrade needs the current input format and prompt.
+              await configure(tx, id, configuration);
+              signal.throwIfAborted();
+              return submissionId;
+            }, context);
           });
           summaryAdmissions.set(key, admission);
           try {
