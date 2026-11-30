@@ -106,6 +106,7 @@ function releaseModelResponse(releaseSummaries: ReleaseModelSummary[], otherEven
 }
 
 function releaseModelGroups(context: Parameters<FauxResponseFactory>[0]): { index: number; repo: string; notes: { tag?: string; notes: string }[] }[] {
+  assert.match(JSON.stringify(context.messages.filter(({ role }) => role === "system")), /releaseSummaries/);
   return summaryModelInput(context).releaseGroups;
 }
 
@@ -850,6 +851,129 @@ test("missing release notes get GitHub lookup priority over earlier PRs", async 
   assert.ok(sent[0].includes(summary));
   assert.ok(sent[0].includes(`<${latest.url}>`) && sent[0].includes("改进了启动流程。"));
   assert.ok(sent[0].includes(`<${release.url}>`) && sent[0].includes(`<${prs[0].url}>`));
+});
+
+for (const purpose of ["announce", "digest"] as const) test(`${purpose} renders ordinary event Markdown when the model wraps it in release JSON`, async () => {
+  const repo = "owner/project";
+  const pr = pullRequestEvent(repo, "pr", 1, { title: "更新测试", pullRequestBody: "Updates tests." });
+  const markdown = `**${repo}**\n\n- 更新了测试。 [查看 PR](${pr.url})`;
+  const signal = AbortSignal.timeout(5_000);
+  const request = { requestId: "announcement:ordinary:0", batchId: "ordinary", attempt: 0, signal };
+  const generation = purpose === "announce" ? { kind: purpose, ...request } : {
+    kind: purpose, channelId: "1", eventType: "PullRequestEvent" as const, events: [{ repo, event: pr }], ...request,
+  };
+  await withAgent(":memory:", [(context) => {
+    assert.equal(summaryModelInput(context).releaseGroups, undefined);
+    assert.doesNotMatch(JSON.stringify(context.messages.filter(({ role }) => role === "system")), /releaseSummaries|otherEvents/);
+    const response = JSON.stringify({ releaseSummaries: [], otherEvents: markdown });
+    return fauxAssistantMessage(purpose === "announce" ? response : `\`\`\`json\n${response}\n\`\`\``);
+  }], async (agent) => {
+    const content = generation.kind === "announce"
+      ? await agent.summarize({ ...request, repo, events: [pr] })
+      : await agent.summarizeDigest(generation);
+    assert.equal(content, markdown);
+    assert.deepEqual(await agent.inspectGeneration(generation, signal), { status: "settled", content: markdown });
+  });
+});
+
+for (const [purpose, legacyFormat] of [
+  ["announce", "wrapped"], ["digest", "wrapped"], ["announce", "mixed"], ["digest", "truncated"],
+  ["announce", "empty"], ["digest", "timeout"], ["announce", "markdown example"], ["digest", "markdown example"],
+] as const) test(`${purpose} retries a saved ${legacyFormat} release JSON message as Markdown with the same nonce`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-summary-format-"));
+  const statePath = join(directory, "feed.sqlite3");
+  const repo = "owner/project";
+  const pr = pullRequestEvent(repo, "pr", 1);
+  const markdown = `**${repo}**\n\n- 更新了测试。 [查看 PR](${pr.url})`;
+  const prefix = legacyFormat === "mixed" ? `## v1\n\n- ${repo} v1 发布 <https://github.com/${repo}/releases/tag/v1>\n\n` : "";
+  const footer = purpose === "digest" ? `\n\n另有 1 条事件未逐条列出。\n- ${repo}：1 条，<${pr.url}>` : "";
+  const wrapped = JSON.stringify({ releaseSummaries: [], otherEvents: legacyFormat === "empty" || legacyFormat === "timeout" ? "" : markdown });
+  const exampleLead = purpose === "digest" ? `## v1\n\n- ${repo} v1 发布 <https://github.com/${repo}/releases/tag/v1>\n\n${markdown}` : markdown;
+  const example = `${exampleLead}\n\n\`\`\`json\n\n${wrapped}\n\`\`\`` + (purpose === "announce" ? "\n\n继续说明…" : "");
+  const signal = AbortSignal.timeout(5_000);
+  let now = Date.parse(fetchedAt);
+  const baseline: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [] }] };
+  const snapshot: ProjectSnapshot = { fetchedAt, repositories: [{ repo, events: [pr] }] };
+  const sent: { content: string; nonce: string }[] = [];
+  const options = {
+    statePath, channelId: "channel", repos: [repo], now: () => now,
+    announcementIntervals: purpose === "digest" ? new Map([["PullRequestEvent", 60]] as const) : undefined,
+  };
+  try {
+    const feed = openProjectFeed({
+      ...options, summarize: async () => markdown, summarizeDigest: async () => markdown + footer,
+      publish: async (message) => {
+        sent.push(message);
+        throw new Error("Discord response lost");
+      },
+      onError: (_, reason) => assert.equal(reason, "Error"),
+    });
+    try {
+      await feed.tick(baseline, signal);
+      await feed.tick(snapshot, signal);
+      if (purpose === "digest") {
+        now += 60_000;
+        await feed.tick(baseline, signal);
+      }
+      assert.equal(sent.length, 1);
+      assert.equal(feed.hasUnconfirmedSends(), true);
+    } finally {
+      feed.close();
+    }
+    {
+      using store = new DatabaseSync(statePath);
+      const body = legacyFormat === "truncated" ? wrapped.slice(0, -8) + "…" : wrapped;
+      const legacyContent = (legacyFormat === "markdown example" ? example : prefix + body) + footer;
+      const table = purpose === "digest" ? "digest_windows" : "pending_announcements";
+      assert.equal(store.prepare(`UPDATE ${table} SET content = ?`).run(legacyContent).changes, 1);
+    }
+    let aborted = false;
+    const retry = openProjectFeed({
+      ...options, summarize: async ({ attempt }) => {
+        assert.equal(legacyFormat, "empty");
+        assert.equal(attempt, 1);
+        return markdown;
+      },
+      summarizeDigest: async ({ attempt }) => {
+        assert.equal(legacyFormat, "timeout");
+        assert.equal(attempt, 1);
+        throw new DOMException("wait deadline", "TimeoutError");
+      },
+      inspectGeneration: async ({ attempt }) => {
+        if (legacyFormat === "timeout" && attempt === 1) return aborted
+          ? { status: "settled", content: markdown + footer } : { status: "running" };
+        assert.ok(legacyFormat === "truncated" || legacyFormat === "empty" || legacyFormat === "timeout");
+        return { status: "settled", content: legacyFormat === "truncated" ? markdown + footer : null };
+      },
+      abortGeneration: async ({ attempt }) => {
+        assert.equal(legacyFormat, "timeout");
+        assert.equal(attempt, 1);
+        aborted = true;
+      },
+      publish: async (message) => sent.push(message),
+      onError: (_, reason) => {
+        assert.equal(legacyFormat, "timeout");
+        assert.equal(reason, "TimeoutError");
+      },
+    });
+    try {
+      await retry.tick(baseline, signal);
+      if (legacyFormat === "timeout") {
+        assert.equal(retry.hasUnsettledGenerations(), true);
+        assert.equal(sent.length, 1);
+        now += 31 * 60_000;
+        await retry.tick(baseline, signal);
+        assert.equal(aborted, true);
+      }
+      assert.equal(retry.hasUnconfirmedSends(), false);
+    } finally {
+      retry.close();
+    }
+    const expected = (legacyFormat === "markdown example" ? example : prefix + markdown) + footer;
+    assert.deepEqual(sent, [sent[0], { content: expected, nonce: sent[0].nonce }]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("mixed announcements fit four releases with long titles and retry a blank PR summary", async () => {

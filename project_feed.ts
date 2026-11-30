@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { DatabaseSync } from "node:sqlite";
-import { isReleaseAnnouncement, summaryRequestId, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
+import { isReleaseAnnouncement, summaryRequestId, unwrapSavedEventSummary, type DigestEvent, type ProjectEvent, type ProjectSnapshot, type SummarizeDigestRequest, type SummarizeRequest,
   type SummaryGeneration, type SummaryInput, type SummaryInspection } from "./project_agent.ts";
 import { defaultAnnouncementTypes } from "./project_channels.ts";
 
@@ -175,7 +175,7 @@ function createProjectFeed(db: DatabaseSync, {
   const markPendingSending = db.prepare("UPDATE pending_announcements SET sending = 1, nonce = ? WHERE id = ? AND nonce IS ?");
   const clearPendingSending = db.prepare("UPDATE pending_announcements SET sending = 0, nonce = NULL WHERE id = ? AND nonce = ?");
   const narrowPending = db.prepare("UPDATE pending_announcements SET id = ?, events = ?, content = NULL, attempt = 0, generation_started_at = NULL WHERE id = ?");
-  const incrementAttempt = db.prepare("UPDATE pending_announcements SET attempt = attempt + 1, generation_started_at = NULL WHERE id = ?");
+  const incrementAttempt = db.prepare("UPDATE pending_announcements SET attempt = attempt + 1, content = NULL, generation_started_at = NULL WHERE id = ?");
   const delivered = db.prepare("DELETE FROM pending_announcements WHERE id = ?");
   const openWindow = db.prepare("INSERT OR IGNORE INTO digest_windows (channel_id, event_type, due_at) VALUES (?, ?, ?)");
   const findWindow = db.prepare("SELECT id FROM digest_windows WHERE channel_id = ? AND event_type = ? AND sealed = 0");
@@ -195,7 +195,7 @@ function createProjectFeed(db: DatabaseSync, {
   const markDigestSending = db.prepare("UPDATE digest_windows SET nonce = ? WHERE id = ? AND nonce IS ?");
   const clearDigestSending = db.prepare("UPDATE digest_windows SET nonce = NULL WHERE id = ? AND nonce = ?");
   const confirmDigest = db.prepare("DELETE FROM digest_windows WHERE id = ? AND nonce = ?");
-  const retryDigest = db.prepare("UPDATE digest_windows SET attempt = attempt + 1, generation_started_at = NULL WHERE id = ?");
+  const retryDigest = db.prepare("UPDATE digest_windows SET attempt = attempt + 1, content = NULL, generation_started_at = NULL WHERE id = ?");
   const resetDigest = db.prepare("UPDATE digest_windows SET content = NULL, attempt = 0, generation_started_at = NULL WHERE id = ?");
   const discardDigest = db.prepare("DELETE FROM digest_windows WHERE id = ?");
   const unconfirmed = db.prepare(`
@@ -462,7 +462,7 @@ function createProjectFeed(db: DatabaseSync, {
         if (!result) return;
         recoveryTail.delete(window);
         failed.delete(window);
-        const filtered = transaction(() => filterDigest(row));
+        const filtered = row.nonce ? "unchanged" : transaction(() => filterDigest(row));
         if (filtered === "removed") return;
         if (filtered === "narrowed") deferredGenerations.add(window);
         else if (result.content) saveDigest.run(result.content, window);
@@ -512,6 +512,18 @@ function createProjectFeed(db: DatabaseSync, {
       }
     }
     return { failed, recoveryUsed };
+  }
+
+  async function repairSavedSummary(generation: SummaryInput, signal: AbortSignal, save: (content: string) => void,
+    advanceAttempt: () => void, regenerate: (attempt: number) => Promise<string>) {
+    const inspected = await inspectGeneration?.(generation, signal);
+    signal.throwIfAborted();
+    if (inspected?.status === "settled" && inspected.content) {
+      save(inspected.content);
+      return inspected.content;
+    }
+    advanceAttempt();
+    return regenerate(generation.attempt + 1);
   }
 
   async function generateAnnouncement(id: string, repo: string, events: ProjectEvent[], attempt: number, signal: AbortSignal) {
@@ -598,19 +610,26 @@ function createProjectFeed(db: DatabaseSync, {
       }
       try {
         let { content, nonce } = row;
-        if (!nonce) {
+        if (content) content = unwrapSavedEventSummary(content);
+        if (!nonce || !content) {
           const events = readDigestEvents(window);
           const id = digestId(channelId, eventType, events.map(({ event }) => event.id));
           if (!content) {
             const waitSignal = generationSignal();
             if (!waitSignal) {
-              deferredGenerations.add(window);
+              if (!row.content) deferredGenerations.add(window);
               blockedTypes.add(eventType);
               continue;
             }
-            content = await generateDigest(window, eventType, events, id, row.attempt, waitSignal);
+            if (row.content) {
+              content = await repairSavedSummary({ kind: "digest", channelId, eventType, events, batchId: id, attempt: row.attempt },
+                waitSignal, (repaired) => saveDigest.run(repaired, window), () => retryDigest.run(window),
+                (attempt) => generateDigest(window, eventType, events, id, attempt, waitSignal));
+            } else {
+              content = await generateDigest(window, eventType, events, id, row.attempt, waitSignal);
+            }
           }
-          nonce = id.slice(0, 24);
+          nonce ??= id.slice(0, 24);
         }
         if (!content) throw new Error("缺少已冻结的汇总正文");
         const deliveryNonce = nonce;
@@ -660,6 +679,8 @@ function createProjectFeed(db: DatabaseSync, {
         }
         try {
           let { id, content, attempt } = row;
+          let savedContent = Boolean(content);
+          if (content) content = unwrapSavedEventSummary(content);
           const queued = JSON.parse(row.events) as ProjectEvent[];
           const events = currentAnnouncementEvents(row, queued, oldestEventAt);
           if (!events.length) {
@@ -671,16 +692,23 @@ function createProjectFeed(db: DatabaseSync, {
           if (events.length !== queued.length) {
             id = narrowAnnouncement(row, events);
             content = null;
+            savedContent = false;
             attempt = 0;
           }
           if (!content) {
             const waitSignal = generationSignal();
             if (!waitSignal) {
-              deferredGenerations.add(id);
+              if (!savedContent) deferredGenerations.add(id);
               blockedRepos.add(row.repo);
               continue;
             }
-            content = await generateAnnouncement(id, row.repo, events, attempt, waitSignal);
+            if (savedContent) {
+              content = await repairSavedSummary({ kind: "announce", batchId: id, attempt }, waitSignal,
+                (repaired) => saveContent.run(repaired, id), () => incrementAttempt.run(id),
+                (nextAttempt) => generateAnnouncement(id, row.repo, events, nextAttempt, waitSignal));
+            } else {
+              content = await generateAnnouncement(id, row.repo, events, attempt, waitSignal);
+            }
           }
           const nonce = row.nonce ?? id.slice(0, 24);
           await sendAnnouncement(content, nonce, Boolean(row.nonce), signal, {

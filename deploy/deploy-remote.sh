@@ -211,7 +211,8 @@ const literals = [
 ];
 const files = [
   "/app/package.json", "/app/package-lock.json", "/app/check_settings.ts", "/app/project_prompts.ts",
-  "/app/prompts/ask.md", "/app/prompts/ask-general.md", "/app/prompts/announce.md", "/app/prompts/digest.md", "/app/prompts/feedback.md",
+  "/app/prompts/ask.md", "/app/prompts/ask-general.md", "/app/prompts/announce.md", "/app/prompts/digest.md",
+  "/app/prompts/release-summary.md", "/app/prompts/feedback.md",
   "/run/discord-bot/settings.json",
 ];
 const directories = [

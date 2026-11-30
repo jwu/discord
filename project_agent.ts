@@ -383,7 +383,7 @@ function releaseMessage(releases: ReleaseBlock[], model: string, footer: string)
   return body + (model ? `\n\n${discordText(model, limit - body.length - 2)}` : "") + footer;
 }
 
-function summaryDraft(requestId: string, input: AnnouncementInput | DigestInput): SubmissionDraft {
+function summaryDraft(requestId: string, input: AnnouncementInput | DigestInput): { draft: SubmissionDraft; withReleaseNotes: boolean } {
   const events = "repository" in input ? input.newEvents.map((event) => ({ repo: input.repository, event })) : input.newEvents;
   const byRepository = new Map<string, ReleaseGroup>();
   const others = events.filter(({ repo, event }) => {
@@ -413,7 +413,7 @@ function summaryDraft(requestId: string, input: AnnouncementInput | DigestInput)
   const releaseInput = releaseGroups.length ? { releaseGroups } : undefined;
   const entry = groups.length ? { kind: ReleaseGroupsEntry.kind, data: { groups, hasOtherEvents: others.length > 0 } } : undefined;
   // Keep the prepared releases with the submission so both recovery paths use the same notes.
-  if (entry && !releaseInput && !others.length) return { type: "write", requestId, entry };
+  if (entry && !releaseInput && !others.length) return { draft: { type: "write", requestId, entry }, withReleaseNotes: false };
   const modelEvents = others.map(({ repo, event }) => {
     const { releasePrerelease: _internal, ...projected } = event;
     return { repo, event: projected };
@@ -421,7 +421,10 @@ function summaryDraft(requestId: string, input: AnnouncementInput | DigestInput)
   const modelInput = "repository" in input
     ? { ...input, newEvents: modelEvents.map(({ event }) => event), ...releaseInput }
     : { ...input, newEvents: modelEvents, ...releaseInput };
-  return { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(modelInput), entry };
+  return {
+    draft: { type: "input", requestId, whenBusy: "reject", content: JSON.stringify(modelInput), entry },
+    withReleaseNotes: Boolean(releaseInput),
+  };
 }
 
 function releaseSummaryLine(value: unknown, limit: number) {
@@ -447,14 +450,46 @@ function releaseGroupDetails(summary?: Record<string, unknown>) {
   return details;
 }
 
-function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup[]; hasOtherEvents: boolean },
-  content: string, footer: string) {
-  let output: Record<string, unknown> | undefined;
+function readReleaseResponse(content: string) {
+  if (!content.startsWith("{") && !content.startsWith("```")) return undefined;
   try {
-    output = record(JSON.parse(content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1")));
+    return record(JSON.parse(content.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1")));
   } catch {
-    // A malformed answer cannot supply release notes.
+    return undefined;
   }
+}
+
+function readWrappedEvents(output: ReturnType<typeof readReleaseResponse>) {
+  if (Array.isArray(output?.releaseSummaries)) return readString(output.otherEvents)?.trim() ?? "";
+}
+
+export function unwrapSavedEventSummary(content: string) {
+  // Older mixed batches put release records before the model response.
+  const wrapper = /(?:^|\n\n)((?:```(?:json)?[^\S\n]*\n\s*)?\{\s*"(?:releaseSummaries|otherEvents)"\s*:)/i.exec(content);
+  if (!wrapper) return content;
+  const start = wrapper.index + wrapper[0].length - wrapper[1].length;
+  const prefix = content.slice(0, start);
+  const releaseRecord = /^- .+ <https:\/\/github\.com\/[^/\s>]+\/[^/\s>]+\/releases(?:\/tag\/[^\s>]+)?>$/;
+  const releaseNotice = /^另有 \d+ (?:次发布未逐条列出|个仓库的发布未列出)。$/;
+  if (prefix) {
+    const lines = prefix.trimEnd().split("\n");
+    if (!lines[0].startsWith("## ") || !lines.some((line) => releaseRecord.test(line))
+      || !lines.every((line) => !line || line.startsWith("## ") || releaseRecord.test(line) || releaseNotice.test(line))) return content;
+  }
+  const wrapped = content.slice(start);
+  // Older digests appended the program-generated footer to the raw model response.
+  const footerStart = wrapped.search(/\n\n另有 \d+ 条事件未逐条列出。/);
+  const response = footerStart < 0 ? wrapped : wrapped.slice(0, footerStart);
+  const output = readReleaseResponse(response);
+  const markdown = readWrappedEvents(output);
+  if (markdown === undefined && (output || !response.endsWith("…")
+    || (response.startsWith("```") && response.includes("\n```")))) return content;
+  // The durable response may still contain the full text when the cached digest was truncated.
+  return markdown ? prefix + markdown + (footerStart < 0 ? "" : wrapped.slice(footerStart)) : null;
+}
+
+function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup[]; hasOtherEvents: boolean },
+  content: string, footer: string, output?: Record<string, unknown>) {
   const hasReleaseNotes = groups.some(({ releases }) => releases.some(({ notes }) => notes));
   const otherEvents = hasReleaseNotes ? readString(output?.otherEvents)?.trim() ?? "" : content;
   if (hasOtherEvents && !otherEvents) return null;
@@ -526,7 +561,7 @@ function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup
   return [body, other].filter(Boolean).join("\n\n") + footer;
 }
 
-async function summaryText(tx: Tx, result: SubmissionRecord, footer?: string) {
+async function summaryText(tx: Tx, result: SubmissionRecord, purpose: ProjectPurpose, footer?: string) {
   if (result.status !== "done" || result.type === "continue") return null;
   const release = await tx.entry(ReleaseSummaryEntry, result.entry);
   const releaseGroups = await tx.entry(ReleaseGroupsEntry, result.entry);
@@ -536,9 +571,11 @@ async function summaryText(tx: Tx, result: SubmissionRecord, footer?: string) {
   }
   const entry = await tx.entry(AssistantEntry, result.answer);
   const message = entry?.model?.[0];
-  const content = message?.role === "assistant"
+  const response = message?.role === "assistant"
     ? message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() : "";
-  if (releaseGroups) return renderReleaseSummary(releaseGroups.data, content, footer ?? "");
+  const output = purpose === "announce" || purpose === "digest" ? readReleaseResponse(response) : undefined;
+  const content = readWrappedEvents(output) ?? response;
+  if (releaseGroups) return renderReleaseSummary(releaseGroups.data, content, footer ?? "", output);
   if (!content) return null;
   if (release) return releaseMessage(release.data, content, footer ?? "");
   return footer === undefined ? content : discordText(content, discordMessageLimit - footer.length) + footer;
@@ -598,10 +635,10 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
     ask?: Pick<AskRequest, "onCancellation"> & { repos?: readonly string[] };
   }) {
     const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
-    const configuration = {
-      model: modelRefs[purpose === "ask-general" ? "ask" : purpose], instructions: projectInstructions(prompts, purpose),
+    const configuration = (withReleaseNotes = false) => ({
+      model: modelRefs[purpose === "ask-general" ? "ask" : purpose], instructions: projectInstructions(prompts, purpose, withReleaseNotes),
       extensions: ask?.repos ? [extension] : [], tools: ask?.repos ? tools : [],
-    };
+    });
     const id = await root.commit(async (tx) => {
       const session = await tx.doc(SessionConversation, sessionKey, null);
       if (session.id) return session.id;
@@ -633,7 +670,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
           const existing = await tx.submissionByRequest(id, requestId);
           if (existing) return existing.id;
           const submissionId = await conversation.admit(tx, draft(input));
-          await configure(tx, id, configuration);
+          await configure(tx, id, configuration());
           signal.throwIfAborted();
           admittedSubmissionId = submissionId;
           if (repos) {
@@ -662,9 +699,10 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
             return conversation.commit(async (tx) => {
               const existing = await tx.submissionByRequest(id, requestId);
               if (existing) return existing.id;
-              const submissionId = await conversation.admit(tx, summaryDraft(requestId, value));
+              const { draft, withReleaseNotes } = summaryDraft(requestId, value);
+              const submissionId = await conversation.admit(tx, draft);
               // An empty session recovered after an upgrade needs the current input format and prompt.
-              await configure(tx, id, configuration);
+              await configure(tx, id, configuration(withReleaseNotes));
               signal.throwIfAborted();
               return submissionId;
             }, context);
@@ -681,7 +719,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
       }
       const result = await submission.wait(context);
       signal.throwIfAborted();
-      return await conversation.commit((tx) => summaryText(tx, result, footer), context);
+      return await conversation.commit((tx) => summaryText(tx, result, purpose, footer), context);
     } catch (error) {
       if (signal.aborted && admittedSubmissionId !== undefined) {
         const submissionId = admittedSubmissionId;
@@ -747,7 +785,7 @@ export async function openProjectAgent({ statePath, models, modelRefs, prompts, 
         const submission = await tx.submissionByRequest(conversation.id, summaryRequestId(generation.batchId, generation.attempt));
         if (!submission) return { status: "missing" };
         if (submission.status === "queued" || submission.status === "placed") return { status: "running" };
-        return { status: "settled", content: await summaryText(tx, submission, footer) };
+        return { status: "settled", content: await summaryText(tx, submission, generation.kind, footer) };
       }, context);
     },
     async abortGeneration(generation: SummaryGeneration, signal: AbortSignal) {

@@ -42,9 +42,9 @@ const guardrails = {
 };
 
 export type ProjectPurpose = keyof typeof guardrails;
-export type ProjectPrompts = Record<ProjectPurpose, string>;
+export type ProjectPrompts = Record<ProjectPurpose | "release-summary", string>;
 
-function loadPrompt(purpose: ProjectPurpose | "feedback", log?: (line: string) => void, directory = new URL("./prompts/", import.meta.url)) {
+function loadPrompt(purpose: keyof ProjectPrompts | "feedback", log?: (line: string) => void, directory = new URL("./prompts/", import.meta.url)) {
   const filename = `${purpose}.md`;
   let bytes: Buffer;
   try {
@@ -63,12 +63,16 @@ function appendGuardrails(prompt: string, rules: readonly string[]) {
 }
 
 export function loadProjectPrompts(log?: (line: string) => void, directory?: URL): ProjectPrompts {
-  const load = (purpose: ProjectPurpose) => loadPrompt(purpose, log, directory);
-  return { ask: load("ask"), "ask-general": load("ask-general"), announce: load("announce"), digest: load("digest") };
+  const load = (purpose: keyof ProjectPrompts) => loadPrompt(purpose, log, directory);
+  return {
+    ask: load("ask"), "ask-general": load("ask-general"), announce: load("announce"), digest: load("digest"),
+    "release-summary": load("release-summary"),
+  };
 }
 
-export function projectInstructions(prompts: ProjectPrompts, purpose: ProjectPurpose) {
-  return appendGuardrails(prompts[purpose], guardrails[purpose]);
+export function projectInstructions(prompts: ProjectPrompts, purpose: ProjectPurpose, withReleaseNotes = false) {
+  const prompt = withReleaseNotes ? prompts[purpose] + "\n\n" + prompts["release-summary"] : prompts[purpose];
+  return appendGuardrails(prompt, guardrails[purpose]);
 }
 
 export function loadFeedbackInstructions(log?: (line: string) => void, directory?: URL) {
