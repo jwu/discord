@@ -75,6 +75,26 @@ test("Discord only classifies a terminal 4xx with no ambiguous REST retry as def
   }
 });
 
+test("announcements suppress link preview cards", async () => {
+  const bodies: unknown[] = [];
+  const rest = new REST({
+    offset: 0, hashSweepInterval: 0, handlerSweepInterval: 0,
+    makeRequest: async (_url, init) => {
+      bodies.push(JSON.parse(String(init.body)));
+      const response = new Response('{"id":"1"}', { status: 200, headers: { "Content-Type": "application/json" } });
+      return {
+        status: 200, statusText: response.statusText, ok: true, headers: response.headers,
+        body: null, bodyUsed: false,
+        json: () => response.json(), text: () => response.text(), arrayBuffer: () => response.arrayBuffer(),
+      };
+    },
+  }).setToken("test-token");
+  await createAnnouncementPublisher(rest)(channelId, { content: "summary", nonce: "nonce" }, signal);
+  assert.deepEqual(bodies, [{
+    content: "summary", nonce: "nonce", enforce_nonce: true, allowed_mentions: { parse: [] }, flags: 4,
+  }]);
+});
+
 test("a definitively rejected head allows a newer batch through and still expires during a pause", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-rejected-"));
   const statePath = join(directory, "feed.sqlite3");

@@ -1,4 +1,4 @@
-import { RESTEvents, Routes, type REST } from "discord.js";
+import { MessageFlags, RESTEvents, Routes, type REST } from "discord.js";
 import { AnnouncementRejected } from "./project_feed.ts";
 
 export function createAnnouncementPublisher(rest: REST) {
@@ -17,7 +17,8 @@ export function createAnnouncementPublisher(rest: REST) {
     responses.set(requestSignal, response);
     try {
       return await rest.post(Routes.channelMessages(channelId), {
-        body: { content, nonce, enforce_nonce: true, allowed_mentions: { parse: [] } },
+        // Announcements link many GitHub pages; suppress the preview cards Discord would unfurl for each one.
+        body: { content, nonce, enforce_nonce: true, allowed_mentions: { parse: [] }, flags: MessageFlags.SuppressEmbeds },
         signal: requestSignal,
       });
     } catch (error) {
