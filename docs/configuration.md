@@ -112,6 +112,35 @@ Bot 在提交生成请求前记录开始时间，正文保存或该次生成结�
 
 并行联调时，两个实例都要运行带服务器过滤的版本。每个实例只在自己的服务器响应。从仓库根目录用 `npm start -- ./settings.test.json` 启动一个测试实例，然后在测试和正式频道各 @ Bot 提问一次，确认每个频道只收到一次回复。测试实例完成首轮 GitHub 轮询后，可以向沙盒推送提交验证播报。
 
+### 在本机运行测试实例
+
+从 worktree 测试改动时，先把主工作区的依赖链接进来：`ln -s <主工作区>/node_modules node_modules`。这个软链接不要提交，删除 worktree 前先删掉它。
+
+本机直连不上 Discord 时，经本机代理启动测试实例。REST 和 GitHub 请求靠代理环境变量走代理，Gateway 的 WebSocket 由 [`scripts/test-proxy.cjs`](../scripts/test-proxy.cjs) 注入代理。在主工作区根目录运行，使测试库和 `settings.test.json` 留在原处：
+
+```sh
+NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost \
+  node --require <worktree>/scripts/test-proxy.cjs <worktree>/discord_bot.ts ./settings.test.json
+```
+
+日志出现 `discord-project-bot ready` 后即可验收。验收结束后用 `pkill -INT -f settings.test.json` 停掉实例，并用 `pgrep -fl settings.test.json` 确认已退出。
+
+### 在沙盒制造事件
+
+本机向沙盒 `git push` 可能卡住，用 `gh api` 直接制造事件：用 `git/refs` 建分支，用 `contents` 提交文件，再通过 `pulls`、`issues`、`issues/<n>/comments` 和 `pulls/<n>/merge` 开 PR、开 Issue、评论和合并。事件要在测试实例完成首轮轮询后制造，否则会被当作基线跳过。批次结构尽量贴近要复现的正式服场景，例如同一批 1 个 PR 加 4 个 Issue。
+
+GitHub 事件流通常延迟几十秒到几分钟，偶尔会漏掉部分事件，通过 API 提交的推送可能一直不出现。用 `gh api repos/jwu/discord-bot-sandbox/events` 核对事件流里实际有哪些事件。
+
+### 查看生成结果
+
+- 模型的输入和输出保存在测试问答库 `discord-ask-test.messages.sqlite3` 的 `entries` 表，`record` 列是 JSON。用 `id` 大于验收前的 `max(id)` 筛出本次记录，再找以 `## <仓库名>` 开头的文本。
+- 尚未发送的播报在各频道播报库的 `pending_announcements` 和 `digest_windows` 表。
+- 用 `sqlite3 -readonly` 只读打开，不要在测试实例运行时写这些库。
+
+### 收尾
+
+验收完成后关闭沙盒里的测试 PR 和 Issue，删除测试分支，删除测试日志。沙盒 `main` 上的测试提交保留，不另行回滚。
+
 ## 状态与重启
 
 升级后，Pi Durable 默认使用 `discord-ask.messages.sqlite3`，启动日志会显示实际路径。`/state/custom` 和 `/state/custom.sqlite3` 都会解析到 `/state/custom.messages.sqlite3`，请为不同实例选择不同的派生路径。常规部署应配置基础路径，由程序派生运行文件名。仅在明确选择新版问答库时，才把 `DISCORD_ASK_STATE_PATH` 显式设为以 `.messages.sqlite3` 结尾的路径。把新库纳入备份和监控，旧会话库保存在原路径以备回滚。续聊从 Discord 回复链获取上下文。每份状态只由一个 Bot 实例写入。

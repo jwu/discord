@@ -10,6 +10,13 @@ Bot 和 Pi Durable 共用一个 rootless Podman 容器，由用户级 systemd �
 2. 将通过验收的提交推送到 `main`，在 GitHub 发布一个指向该提交的稳定 Release。
 3. 发布 Release 后，由部署人员指定 tag 并启动部署。目标主机验证发布状态，从 tag 对应的干净源码构建和安装。
 
+Release 的约定：
+
+- 常规改动递增补丁号，如 `v0.3.8` 到 `v0.3.9`。标题即版本号。
+- 说明用中文，按「## 改进」「## Bug 修复」分节，只写用户能感知的变化，省略没有内容的小节。
+- `gh release create vX.Y.Z --target <完整 SHA>`。缩写 SHA 会被 GitHub 拒绝。
+- 正式部署前先运行 `npm run deploy -- vX.Y.Z --dry-run`，通过后再正式部署。部署完成后确认本机的测试实例已关闭。
+
 ## 从 Mac 一键部署
 
 在 Mac 的仓库目录使用 Node.js 24、npm 和 OpenSSH。为 `macmini-2012` 配置 SSH 别名及密钥认证，并先通过可信渠道核验目标机的主机密钥，将它加入本机的 `known_hosts`。部署使用严格主机密钥检查和非交互认证。本机配置必须是当前用户拥有的 `0600` 普通文件，经 SSH 标准输入传送。目标机的现用配置和暂存配置同样必须由部署用户拥有且权限为 `0600`。组或其他用户可写的父目录须设置 sticky 位。
