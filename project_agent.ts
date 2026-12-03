@@ -38,7 +38,7 @@ export type ProjectSnapshot = {
 
 type AgentOptions = {
   statePath: string; models: Models; modelRefs: BotModelRefs; prompts: ProjectPrompts;
-  github?: GitHubRestOptions;
+  github?: GitHubRestOptions & { detailLookup?: DetailLookupOptions };
 };
 type AgentRequest = { requestId: string; signal: AbortSignal };
 type BatchAttempt = { batchId: string; attempt: number };
@@ -93,8 +93,9 @@ type FetchOptions = {
   fetcher?: typeof fetch;
 };
 
-const detailLookupLimit = 4;
-const detailLookupMs = 2_000;
+// Event payloads omit PR titles and bodies, so every opened PR usually needs one GET.
+const defaultDetailLookup = { limit: 20, concurrency: 4, ms: 5_000 };
+type DetailLookupOptions = Partial<typeof defaultDetailLookup>;
 const discordMessageLimit = 1900;
 const digestDetailLimit = 50;
 const digestFooterRepoLimit = 10;
@@ -206,7 +207,8 @@ function matchesPublishedRelease(item: Record<string, unknown>, lookup: ReleaseL
 }
 
 async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal, lookup: boolean,
-  { token, fetcher = fetch }: GitHubRestOptions = {}) {
+  { token, fetcher = fetch, detailLookup }: GitHubRestOptions & { detailLookup?: DetailLookupOptions } = {}) {
+  const { limit: detailLookupLimit, concurrency: detailLookupConcurrency, ms: detailLookupMs } = { ...defaultDetailLookup, ...detailLookup };
   signal.throwIfAborted();
   const lookups = new Map<string, PullRequestLookup | ReleaseLookup>();
   const projected = events.map(({ repo, event }) => {
@@ -257,22 +259,25 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
     const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(detailLookupMs)]);
     const context = withAbortSignal(lookupSignal, BACKGROUND_CONTEXT);
     const headers = githubHeaders(token);
-    for (const [path, details] of missing.slice(0, detailLookupLimit)) {
-      if (lookupSignal.aborted || performance.now() >= deadline) break;
+    const queue = missing.slice(0, detailLookupLimit);
+    let next = 0;
+    let stopped = false;
+    // Returns false when the remaining lookups should not start.
+    const lookupOne = async ([path, details]: (typeof queue)[number]) => {
       try {
         const response = await fetchGitHubResponse(fetcher, `https://api.github.com/repos/${path}`, headers, context);
         if (!response.ok || response.redirected || !response.body || lookupSignal.aborted) {
           cancelGitHubBody(response);
           if (response.status === 429 || (response.status === 403
-            && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))) break;
-          continue;
+            && (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))) return false;
+          return true;
         }
         const item = record(await readGitHubJson(response.body, context, deadline));
-        if (!item || lookupSignal.aborted || performance.now() >= deadline) continue;
+        if (!item || lookupSignal.aborted || performance.now() >= deadline) return true;
         if (details.kind === "release") {
-          if (!matchesPublishedRelease(item, details)) continue;
+          if (!matchesPublishedRelease(item, details)) return true;
           const body = releaseText(item.body, "body", token);
-          if (lookupSignal.aborted || performance.now() >= deadline) break;
+          if (lookupSignal.aborted || performance.now() >= deadline) return false;
           for (const { event, prerelease } of details.targets) {
             if (event.tag !== item.tag_name || (prerelease !== undefined && prerelease !== item.prerelease)
               || (event.action === "released" && item.prerelease) || (event.action === "prereleased" && !item.prerelease)) continue;
@@ -280,17 +285,26 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
           }
         } else {
           const baseRepo = record(record(item.base)?.repo);
-          if (item.number !== details.number || githubRepository(baseRepo?.full_name) !== details.repository) continue;
+          if (item.number !== details.number || githubRepository(baseRepo?.full_name) !== details.repository) return true;
           const title = details.title ?? pullRequestText(item.title, "title", token);
           const body = details.pullRequestBody ?? pullRequestText(item.body, "body", token);
-          if (lookupSignal.aborted || performance.now() >= deadline) break;
+          if (lookupSignal.aborted || performance.now() >= deadline) return false;
           details.title = title;
           details.pullRequestBody = body;
         }
       } catch {
         // Unavailable details leave the event usable as-is.
       }
-    }
+      return true;
+    };
+    // A small worker pool starts lookups in queue order; a rate limit or expired budget stops new starts.
+    const worker = async () => {
+      while (!stopped && next < queue.length) {
+        if (lookupSignal.aborted || performance.now() >= deadline) { stopped = true; break; }
+        if (!await lookupOne(queue[next++])) stopped = true;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(detailLookupConcurrency, queue.length) }, worker));
   }
   signal.throwIfAborted();
   return projected.map(({ repo, event, details }) => details ? {

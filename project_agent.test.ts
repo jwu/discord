@@ -27,6 +27,9 @@ const fetchedAt = "2026-01-01T00:00:00.000Z";
 
 type ProjectAgent = Awaited<ReturnType<typeof openProjectAgent>>;
 
+// The pre-v0.3.9 lookup shape keeps the edge-case tests deterministic: one GET at a time, four per batch.
+const sequentialLookup = { limit: 4, concurrency: 1, ms: 2_000 };
+
 async function withAgent(statePath: string, responses: FauxResponseStep[], run: (agent: ProjectAgent) => Promise<void>,
   github?: Parameters<typeof openProjectAgent>[0]["github"],
 ) {
@@ -839,7 +842,7 @@ test("missing release notes get GitHub lookup priority over earlier PRs", async 
     } finally {
       feed.close();
     }
-  }, { fetcher: async (url) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url) => {
     const path = String(url).split(`/repos/${repo}/`)[1];
     gets.push(path);
     if (path === "releases/9") return Response.json({ ...publishedRelease(repo, 9), body: `## ${first}\n## ${second}` });
@@ -1268,7 +1271,7 @@ test("release lookup rejects unrelated, unpublished or redirected notes and stop
       assert.doesNotMatch(summary, /修复缓存/);
       assert.equal(await agent.summarize(request), summary);
     }
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     assert.equal(options?.redirect, "error");
     assert.equal(new Headers(options?.headers).has("authorization"), false);
     if (String(url) === `https://api.github.com/repos/${repo}/releases/tags/stable%2Fv1`) {
@@ -1307,7 +1310,7 @@ test("PR enrichment falls back on restricted, redirected and unverifiable respon
       requestId: "fallback", batchId: "fallback", attempt: 0 };
     assert.equal(await agent.summarize(request), "fallback announcement");
     assert.equal(await agent.summarize(request), "fallback announcement");
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     gets.push(String(url));
     assert.equal(new Headers(options?.headers).has("authorization"), false);
     switch (gets.length) {
@@ -1360,7 +1363,7 @@ test("PR lookup ignores HTTP and transport failures and stops its batch at rate 
         requestId: id, batchId: id, attempt: 0 }), "basic PR facts");
     }
     await oversizeCanceled.promise;
-  }, { fetcher: async (url) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url) => {
     gets.push(String(url));
     switch (gets.length) {
       case 1: return new Response("unauthorized", { status: 401 });
@@ -1375,6 +1378,31 @@ test("PR lookup ignores HTTP and transport failures and stops its batch at rate 
     }
   } });
   assert.deepEqual(gets, [1, 2, 3, 4, 5, 6].map((number) => `https://api.github.com/repos/${repo}/pulls/${number}`));
+});
+
+test("default PR lookup runs four GETs at a time and fills titles for up to twenty PRs", async () => {
+  const repo = "owner/project";
+  const events = Array.from({ length: 22 }, (_, index) => pullRequestEvent(repo, `pr-${index + 1}`, index + 1));
+  const gets: number[] = [];
+  let active = 0;
+  let peak = 0;
+  await withAgent(":memory:", [(context) => {
+    const titles = summaryModelInput(context).newEvents.map(({ title }: ProjectEvent) => title);
+    assert.deepEqual(titles, events.map(({ number }) => number! <= 20 ? `PR ${number}` : undefined));
+    return fauxAssistantMessage("titled PRs");
+  }], async (agent) => {
+    assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupDetails: true,
+      requestId: "pool", batchId: "pool", attempt: 0 }), "titled PRs");
+  }, { fetcher: async (url) => {
+    const number = Number(String(url).split("/").at(-1));
+    gets.push(number);
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    active--;
+    return Response.json({ ...pullRequestIdentity(repo, number), title: `PR ${number}`, body: "Details." });
+  } });
+  assert.equal(peak, 4);
+  assert.deepEqual(gets, Array.from({ length: 20 }, (_, index) => index + 1));
 });
 
 test("a PR digest looks up only its latest fifty details and deduplicates by case-insensitive repository and number", async () => {
@@ -1518,7 +1546,7 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
         for (const event of [events[1], events[3], events[5]]) assert.ok(content.includes(`<${event.url}>`));
         assert.ok(content.endsWith("mixed summary"));
       }
-    }, { fetcher: async (url) => {
+    }, { detailLookup: sequentialLookup, fetcher: async (url) => {
       const target = String(url);
       gets.push(target);
       if (target.endsWith("/pulls/1")) {
@@ -1533,7 +1561,7 @@ test("mixed PR and release lookup shares four attempts, including failures, outs
     await withAgent(agentPath, [], async (agent) => {
       assert.deepEqual(await agent.inspectGeneration({ kind: "announce", batchId: "mixed", attempt: 0 }, request.signal), { status: "settled", content });
       assert.equal(await agent.summarize({ ...request, lookupDetails: false }), content);
-    }, { fetcher: async (url) => { gets.push(String(url)); return new Response(null, { status: 404 }); } });
+    }, { detailLookup: sequentialLookup, fetcher: async (url) => { gets.push(String(url)); return new Response(null, { status: 404 }); } });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -1583,7 +1611,7 @@ for (const failure of ["timeout", "request cancellation", "host shutdown"] as co
         caller.abort();
         await Promise.allSettled([result]);
       }
-    }, { fetcher: async (url) => {
+    }, { detailLookup: sequentialLookup, fetcher: async (url) => {
       gets.push(String(url));
       if (gets.length === 1) return Response.json(publishedRelease(repo, 2));
       if (failure === "timeout") {
@@ -1676,7 +1704,7 @@ test("PR GETs use the same elapsed-time budget and preserve the details received
   }], async (agent) => {
     assert.equal(await agent.summarize({ repo, events, signal: AbortSignal.timeout(5_000), lookupDetails: true,
       requestId: "shared-deadline", batchId: "shared-deadline", attempt: 0 }), "partially enriched PR summary");
-  }, { fetcher: async (url) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url) => {
     const number = Number(String(url).split("/").at(-1));
     gets.push(number);
     now += 750;
@@ -1721,7 +1749,7 @@ test("concurrent callers share PR lookup and admission while one waiter can canc
       release.resolve();
       await Promise.allSettled(callers);
     }
-  }, { fetcher: async (url, options) => {
+  }, { detailLookup: sequentialLookup, fetcher: async (url, options) => {
     const number = Number(String(url).split("/").at(-1));
     gets.push(number);
     if (number === 1) {
