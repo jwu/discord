@@ -855,7 +855,7 @@ function summarizeEvent(repo: string, value: unknown, includeAnnouncementDetails
         number,
         title: includeAnnouncementDetails ? pullRequestText(pr?.title, "title", token) : readString(pr?.title),
         ...(includeAnnouncementDetails && { pullRequestBody: pullRequestText(pr?.body, "body", token) }),
-        merged: typeof pr?.merged === "boolean" ? pr.merged : undefined,
+        merged: info.action === "merged" ? true : typeof pr?.merged === "boolean" ? pr.merged : undefined,
         url: number === undefined ? base : `${base}/pull/${number}`,
       };
     }

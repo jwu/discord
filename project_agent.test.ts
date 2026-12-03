@@ -3948,6 +3948,7 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
     return Response.json([
       { id: "1", type: "PullRequestEvent", payload: { action: "closed", number: 12, pull_request: { merged: true } } },
       { id: "2", type: "ReleaseEvent", payload: { release: { tag_name: "stable/v1" } } },
+      { id: "6", type: "PullRequestEvent", payload: { action: "merged", number: 13, pull_request: { number: 13 } } },
       { id: "3", type: "WatchEvent", payload: {} },
       { type: "PushEvent", payload: {} },
       { id: "5", type: "PushEvent", payload: null },
@@ -3956,8 +3957,10 @@ test("GitHub activity includes source links and distinguishes unavailable reposi
   const { repositories } = await fetchProjectActivity(["owner/project", "owner/missing"], { fetcher: fakeFetch });
   const [project, missing] = repositories;
   assert.ok("events" in project);
-  assert.equal(project.events.length, 2);
+  assert.equal(project.events.length, 3);
   assert.equal(project.events[0].merged, true);
+  assert.equal(project.events[2].action, "merged");
+  assert.equal(project.events[2].merged, true);
   assert.equal(project.events[0].url, "https://github.com/owner/project/pull/12");
   assert.equal(project.events[1].url, "https://github.com/owner/project/releases/tag/stable%2Fv1");
   assert.deepEqual(missing, { repo: "owner/missing", unavailable: "HTTP 404" });

@@ -95,6 +95,26 @@ test("announcements suppress link preview cards", async () => {
   }]);
 });
 
+test("merged pull requests are announced while other pull request actions stay quiet", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "discord-feed-merged-"));
+  const pull = (id: string, action: string): ProjectEvent => ({ ...push, id, type: "PullRequestEvent", action, number: 1, url: `https://github.com/${repo}/pull/1` });
+  const sent: string[] = [];
+  const feed = openProjectFeed({
+    statePath: join(directory, "feed.sqlite3"), channelId, repos: [repo],
+    summarize: async ({ events }: { events: ProjectEvent[] }) => events.map(({ id }) => id).join(","),
+    publish: async ({ content }: { content: string }) => { sent.push(content); },
+    onError: (_repo: string, reason: string) => assert.fail(reason),
+  });
+  try {
+    await feed.tick(snapshot([]), signal);
+    await feed.tick(snapshot([pull("merged", "merged"), pull("labeled", "labeled")]), signal);
+    assert.deepEqual(sent, ["merged"]);
+  } finally {
+    feed.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a definitively rejected head allows a newer batch through and still expires during a pause", async () => {
   const directory = await mkdtemp(join(tmpdir(), "discord-feed-rejected-"));
   const statePath = join(directory, "feed.sqlite3");

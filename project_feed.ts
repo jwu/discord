@@ -59,6 +59,8 @@ function shouldAnnounce(event: ProjectEvent) {
     case "PushEvent":
       return true;
     case "PullRequestEvent":
+      // GitHub's slimmed event payloads report merges as a distinct "merged" action.
+      return event.action !== undefined && ["opened", "reopened", "closed", "merged"].includes(event.action);
     case "IssuesEvent":
       return event.action !== undefined && ["opened", "reopened", "closed"].includes(event.action);
     case "ReleaseEvent":
