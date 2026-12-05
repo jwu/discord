@@ -683,6 +683,75 @@ test("immediate PR announcements enrich only admitted events and retain their so
   assert.deepEqual(sent[0], sent[1]);
 });
 
+test("announcements pass explicit same-repo Issue links through event and REST PR details", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const raw = (id: string, type: ProjectEvent["type"], payload: object) => ({
+    id, type, created_at: fetchedAt, actor: { login: "jwu" }, payload,
+  });
+  const snapshot = await fetchProjectActivity([repo], {
+    includeAnnouncementDetails: true,
+    fetcher: async () => Response.json([
+      raw("merge", "PullRequestEvent", { number: 169, action: "closed", pull_request: { merged: true } }),
+      raw("open", "PullRequestEvent", { number: 169, action: "opened" }),
+      raw("comment", "IssueCommentEvent", { action: "created", issue: { number: 168, title: "工程主干迁移" },
+        comment: { id: 45, body: "记录 PR #169 验收通过。" } }),
+      raw("second-pr", "PullRequestEvent", { number: 170, action: "opened", pull_request: {
+        title: "Follow-up", body: [
+          `关联 Issue：[工单](/${repo}/issues/168)`, "<!-- Fixes #167 -->",
+          "~~~md", "示例", "Fixes #167", "~~~", "Refs #167",
+        ].join("\n"),
+      } }),
+      ...[165, 166, 167].map((number) => raw(`issue-${number}`, "IssuesEvent", {
+        action: "opened", issue: { number, title: `Issue ${number}` },
+      })),
+    ]),
+  });
+  const sent: string[] = [];
+  const output = [
+    `## ${repo}　2 个 PR · 4 个 Issue`, "",
+    `[Issue #168：工程主干迁移](${base}/issues/168#issuecomment-45)`,
+    `- 🟣 \`jwu\` 合并 [PR #169 清理迁移说明](${base}/pull/169)`,
+    `- 🆕 \`jwu\` 新建 [PR #170 Follow-up](${base}/pull/170)`,
+    `- 💬 \`jwu\` 评论 [Issue #168](${base}/issues/168#issuecomment-45)：记录 PR #169 验收通过。`,
+    ...[165, 166, 167].flatMap((number) => ["", `🆕 \`jwu\` 新建 [Issue #${number} Issue ${number}](${base}/issues/${number})`]),
+  ].join("\n");
+  const signal = AbortSignal.timeout(5_000);
+  await withAgent(":memory:", [(context) => {
+    const { newEvents }: { newEvents: ProjectEvent[] } = summaryModelInput(context);
+    assert.match(JSON.stringify(context.messages.filter(({ role }) => role === "system")), /relatedIssueNumbers/);
+    assert.deepEqual(newEvents.filter(({ type }) => type === "PullRequestEvent").map(({ id, relatedIssueNumbers }) => [id, relatedIssueNumbers]),
+      [["second-pr", [168]], ["open", [168]], ["merge", [168]]]);
+    assert.equal(newEvents.find(({ id }) => id === "merge")?.merged, true);
+    assert.equal(newEvents.find(({ id }) => id === "comment")?.url, `${base}/issues/168#issuecomment-45`);
+    assert.ok(!newEvents.find(({ id }) => id === "merge")?.pullRequestBody?.includes("https://"));
+    return fauxAssistantMessage(output);
+  }], async (agent) => {
+    const feed = openProjectFeed({
+      statePath: ":memory:", channelId: "channel", repos: [repo], summarize: agent.summarize,
+      announcementTypes: ["PullRequestEvent", "IssuesEvent", "IssueCommentEvent"],
+      publish: async ({ content }) => { sent.push(content); },
+      onError: (_source, reason) => { assert.fail(reason); },
+    });
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ ...snapshot, fetchedAt }, signal);
+    } finally {
+      feed.close();
+    }
+  }, { fetcher: async (url) => {
+    assert.equal(url, `https://api.github.com/repos/${repo}/pulls/169`);
+    return Response.json({ ...pullRequestIdentity(repo, 169), title: "清理迁移说明", body: [
+      `关联：工单 [#168](${base}/issues/168) 步 7`,
+      "Closes other/project#165",
+      "关联：[#166](https://github.com/other/project/issues/166)",
+      `关联：[#167](${base}/pull/167)`,
+      "Closes #190",
+    ].join("\n") });
+  } });
+  assert.deepEqual(sent, [output]);
+});
+
 test("release announcements prioritize local notes, preserve event facts on enrichment and replay the saved send", async () => {
   const repo = "owner/project";
   const token = "fake-release-credential";

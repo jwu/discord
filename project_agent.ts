@@ -19,6 +19,7 @@ export type ProjectEvent = {
   number?: number;
   title?: string;
   pullRequestBody?: string;
+  relatedIssueNumbers?: number[];
   merged?: boolean;
   tag?: string;
   releaseBody?: string;
@@ -101,7 +102,7 @@ const digestDetailLimit = 50;
 const digestFooterRepoLimit = 10;
 const digestFooterLimit = 1000;
 
-type PullRequestDetails = Pick<ProjectEvent, "title" | "pullRequestBody">;
+type PullRequestDetails = Pick<ProjectEvent, "title" | "pullRequestBody" | "relatedIssueNumbers">;
 type PullRequestLookup = PullRequestDetails & { kind: "pull"; repository: string; number: number };
 type ReleaseLookup = { kind: "release"; repository: string; id?: number; targets: { event: ProjectEvent; prerelease?: boolean }[] };
 
@@ -127,6 +128,32 @@ function pullRequestText(value: unknown, field: "title" | "body", token?: string
   if (field === "body") input = input.replace(/<!--[\s\S]*?(?:-->|$)/g, "");
   const text = githubText(input.trim(), limit, token);
   if (text?.replace(/\[(?:链接已省略|已隐藏)\]/g, "").trim()) return text;
+}
+
+function relatedIssueNumbers(repo: string, value: unknown) {
+  if (typeof value !== "string") return;
+  const repository = githubRepository(repo);
+  if (!repository) return;
+  const numbers = new Set<number>();
+  const body = value.replace(/<!--[\s\S]*?(?:-->|$)/g, "")
+    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[`~]*[ \t\r]*$|(?![\s\S]))/gm, "")
+    .replace(/`[^`\n]*`/g, "")
+    .replace(/\[[^\]\n]*\]\(<?([^)>\s]+)>?(?:[ \t]+"[^"\n]*")?\)/g, "$1");
+  const reference = /https?:\/\/[^\s<>,;，；]+|(?<![\w/.-])(?:\/?[\w.-]+\/[\w.-]+\/|\/)?issues\/\d+\b|[\w.-]+\/[\w.-]+#\d+|(?<![\w/#-])#\d+/gi;
+  for (const line of body.split(/\r?\n/)) {
+    const related = line.match(/^\s*(?:[-*]\s+)?\**(?:关联(?:\s*(?:Issue|工单))?|Related\s+Issues?)\**\s*[:：]\s*\**(.*)/i)?.[1];
+    const closing = line.match(/^\s*(?:[-*]\s+)?\**(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(.*)/i)?.[1];
+    const references = (related ?? closing ?? "").matchAll(reference);
+    for (const match of references) {
+      if (related === undefined && match.index !== 0) break;
+      const [target] = match;
+      const issue = target.match(/^(?:(?:(?:https:\/\/github\.com\/|\/)?([\w.-]+\/[\w.-]+)\/|\/)?issues\/|(?:([\w.-]+\/[\w.-]+))?#)(\d+)(?:\/?[).。!！?？]*|#issuecomment-\d+)$/i);
+      if (!issue || (issue[1] ?? issue[2] ?? repository).toLowerCase() !== repository) continue;
+      const number = positiveNumber(Number(issue[3]));
+      if (number !== undefined) numbers.add(number);
+    }
+  }
+  if (numbers.size) return [...numbers];
 }
 
 const releasePlaceholder = /^(?:tbd|todo|n\/?a|none|no changes|no release notes(?: provided)?|无(?:说明|更新|变更)?|暂无(?:发布说明|说明|更新|变更)?|待(?:补充|填写))$/i;
@@ -211,6 +238,17 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
   const { limit: detailLookupLimit, concurrency: detailLookupConcurrency, ms: detailLookupMs } = { ...defaultDetailLookup, ...detailLookup };
   signal.throwIfAborted();
   const lookups = new Map<string, PullRequestLookup | ReleaseLookup>();
+  const issues = new Map<string, Set<number>>();
+  for (const { repo, event } of events) {
+    if (event.type !== "IssuesEvent" && event.commentTarget !== "issue") continue;
+    const number = positiveNumber(event.number);
+    const repository = githubRepository(repo);
+    if (repository && number !== undefined) {
+      const numbers = issues.get(repository) ?? new Set<number>();
+      numbers.add(number);
+      issues.set(repository, numbers);
+    }
+  }
   const projected = events.map(({ repo, event }) => {
     if (event.type === "ReleaseEvent") {
       const { releaseId, releasePrerelease, releaseBody, ...original } = event;
@@ -245,6 +283,9 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
       }
       pull.title ??= title;
       pull.pullRequestBody ??= body;
+      if (event.relatedIssueNumbers?.length) {
+        pull.relatedIssueNumbers = [...new Set([...pull.relatedIssueNumbers ?? [], ...event.relatedIssueNumbers])];
+      }
       details = pull;
     }
     return { repo, event: { ...event, title, pullRequestBody: body }, details };
@@ -291,6 +332,8 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
           if (lookupSignal.aborted || performance.now() >= deadline) return false;
           details.title = title;
           details.pullRequestBody = body;
+          const references = relatedIssueNumbers(details.repository, item.body);
+          if (references) details.relatedIssueNumbers = [...new Set([...details.relatedIssueNumbers ?? [], ...references])];
         }
       } catch {
         // Unavailable details leave the event usable as-is.
@@ -307,9 +350,15 @@ async function prepareSummaryDetails(events: DigestEvent[], signal: AbortSignal,
     await Promise.all(Array.from({ length: Math.min(detailLookupConcurrency, queue.length) }, worker));
   }
   signal.throwIfAborted();
-  return projected.map(({ repo, event, details }) => details ? {
-    repo, event: { ...event, title: event.title ?? details.title, pullRequestBody: event.pullRequestBody ?? details.pullRequestBody },
-  } : { repo, event });
+  return projected.map(({ repo, event, details }) => {
+    if (event.type !== "PullRequestEvent") return { repo, event };
+    const { relatedIssueNumbers: _, ...original } = event;
+    const related = details?.relatedIssueNumbers?.filter((number) => issues.get(details.repository)?.has(number));
+    return { repo, event: {
+      ...original, title: event.title ?? details?.title, pullRequestBody: event.pullRequestBody ?? details?.pullRequestBody,
+      ...(related?.length && { relatedIssueNumbers: related }),
+    } };
+  });
 }
 
 export function discordText(content: string, limit = discordMessageLimit) {
@@ -868,7 +917,10 @@ function summarizeEvent(repo: string, value: unknown, includeAnnouncementDetails
         type,
         number,
         title: includeAnnouncementDetails ? pullRequestText(pr?.title, "title", token) : readString(pr?.title),
-        ...(includeAnnouncementDetails && { pullRequestBody: pullRequestText(pr?.body, "body", token) }),
+        ...(includeAnnouncementDetails && {
+          pullRequestBody: pullRequestText(pr?.body, "body", token),
+          relatedIssueNumbers: relatedIssueNumbers(repo, pr?.body),
+        }),
         merged: info.action === "merged" ? true : typeof pr?.merged === "boolean" ? pr.merged : undefined,
         url: number === undefined ? base : `${base}/pull/${number}`,
       };
