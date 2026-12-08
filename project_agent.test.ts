@@ -12,7 +12,7 @@ import { configure, ConversationBusy, createRegistry, defineDoc, defineDocFamily
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { configureBotModels } from "./bot_models.ts";
 import { readBotSettings } from "./bot_settings.ts";
-import { fetchProjectActivity, openProjectAgent, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
+import { fetchProjectActivity, openProjectAgent, summaryRequestId, type ProjectEvent, type ProjectSnapshot, type SummarizeRequest } from "./project_agent.ts";
 import { projectChannels } from "./project_channels.ts";
 import { AnnouncementRejected, openProjectFeed } from "./project_feed.ts";
 import { nextProjectPollAt, planProjectPoll, pollProjectChannels, runProjectPoll } from "./project_poll.ts";
@@ -749,7 +749,7 @@ test("announcements pass explicit same-repo Issue links through event and REST P
       "Closes #190",
     ].join("\n") });
   } });
-  assert.deepEqual(sent, [output]);
+  assert.deepEqual(sent, [output.replace("2 个 PR · 4 个 Issue", "1 个 PR 新建 · 1 个 PR 合并 · 3 个 Issue 新建 · 1 个 Issue 仅评论")]);
 });
 
 test("release announcements prioritize local notes, preserve event facts on enrichment and replay the saved send", async () => {
@@ -1266,6 +1266,91 @@ for (const scheduled of [false, true]) for (const checkpoint of ["lookup", "sett
     }
   });
 }
+
+test("announcements correct misleading issue states and totals before publishing or recovering a summary", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const pr = pullRequestEvent(repo, "merge", 257, { action: "merged", merged: true, actor: "jwu", title: "README" });
+  const issues: ProjectEvent[] = [258, 259, 260, 261].map((number) => ({
+    id: `issue-${number}`, type: "IssuesEvent", action: "opened", at: fetchedAt, actor: "jwu", number,
+    title: `迁移 ${number}`, url: `${base}/issues/${number}`,
+  }));
+  const output = [
+    `## ${repo}　4 个 PR · 4 个 Issue`,
+    `🟣 \`jwu\` 合并 [PR #257 README](${pr.url})`,
+    ...issues.map(({ number, title, url }) => `${number === 258 ? "✅　`jwu`　完成了　" : "✅ `jwu` 完成 "}[Issue #${number} ${title}](${url})`),
+    `- 参考 [PR #257 README](${pr.url}) 的验收记录。`,
+  ].join("\n\n");
+  const expected = output.replace("4 个 PR · 4 个 Issue", "1 个 PR 合并 · 4 个 Issue 新建")
+    .replace("✅　`jwu`　完成了　", "🆕 `jwu` 新建 ").replaceAll("✅ `jwu` 完成 ", "🆕 `jwu` 新建 ");
+  await withAgent(":memory:", [() => fauxAssistantMessage(output)], async (agent) => {
+    const signal = AbortSignal.timeout(5_000);
+    const sent: string[] = [];
+    let processed: SummarizeRequest | undefined;
+    const feed = openProjectFeed({ statePath: ":memory:", channelId: "channel", repos: [repo],
+      summarize: (request) => { processed = request; return agent.summarize(request); },
+      publish: async ({ content }) => { sent.push(content); }, onError: (_, reason) => assert.fail(reason),
+    });
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [pr, ...issues] }] }, signal);
+      assert.deepEqual(sent, [expected]);
+      assert.ok(processed);
+      assert.deepEqual(await agent.inspectGeneration({ kind: "announce", batchId: processed.batchId, attempt: processed.attempt }, signal),
+        { status: "settled", content: expected });
+    } finally {
+      feed.close();
+    }
+  });
+});
+
+test("issue digests count each repository separately and require a later event to reopen a closed issue", async () => {
+  const repo = "owner/project";
+  const otherRepo = "owner/other";
+  const opened = "2026-06-01T12:00:00Z";
+  const closed = "2026-06-01T12:01:00Z";
+  const reopened = "2026-06-01T12:02:00Z";
+  const issue = (repository: string, action: string, at: string) => ({
+    repo: repository,
+    event: { id: `${repository}:${action}`, type: "IssuesEvent" as const, number: 1, action, at, actor: "jwu", url: `https://github.com/${repository}/issues/1` },
+  });
+  const output = [
+    `## ${repo}　2 个 Issue`,
+    `✅ \`jwu\` 完成 [Issue #1 Reopened](https://github.com/${repo}/issues/1)`,
+    `## ${otherRepo}　2 个 PR`,
+    `🔄 \`jwu\` 重新打开 [Issue #1 Closed](https://github.com/${otherRepo}/issues/1)`,
+  ].join("\n\n");
+  const expected = [
+    `## ${repo}　1 个 Issue 重新打开`,
+    `🔄 \`jwu\` 重新打开 [Issue #1 Reopened](https://github.com/${repo}/issues/1)`,
+    `## ${otherRepo}　1 个 Issue 关闭`,
+    `✅ \`jwu\` 完成 [Issue #1 Closed](https://github.com/${otherRepo}/issues/1)`,
+  ].join("\n\n");
+  await withAgent(":memory:", [() => fauxAssistantMessage(output)], async (agent) => {
+    const signal = AbortSignal.timeout(5_000);
+    const generation = { kind: "digest", batchId: "issue-state-transitions", attempt: 0, channelId: "channel", eventType: "IssuesEvent",
+      events: [issue(repo, "reopened", reopened), issue(otherRepo, "reopened", closed), issue(repo, "closed", closed),
+        issue(otherRepo, "closed", closed), issue(repo, "opened", opened), issue(otherRepo, "opened", opened)],
+    } as const;
+    const request = { ...generation, events: [...generation.events] };
+    const content = await agent.summarizeDigest({ ...request, requestId: summaryRequestId(generation.batchId, 0), signal });
+    assert.equal(content, expected);
+    assert.deepEqual(await agent.inspectGeneration(request, signal), { status: "settled", content: expected });
+  });
+});
+
+test("mixed summaries count pushes in their repository section and render releases separately", async () => {
+  const repo = "owner/project";
+  const release = releaseEvent(repo, "release", undefined, { tag: "v1" });
+  const push: ProjectEvent = { id: "push", type: "PushEvent", at: fetchedAt, url: `https://github.com/${repo}/commit/a` };
+  const output = `## ${repo}　1 次版本发布 · 3 次推送\n\n⬆️ \`jwu\` 推送到 [main](${push.url})`;
+  await withAgent(":memory:", [() => fauxAssistantMessage(output)], async (agent) => {
+    const batchId = "mixed-release-push-count";
+    const content = await agent.summarize({ repo, events: [release, push], batchId, attempt: 0, requestId: summaryRequestId(batchId, 0),
+      signal: AbortSignal.timeout(5_000) });
+    assert.equal(content, `## v1\n\n- ${repo} v1 发布（event-author） <${release.url}>\n\n` + output.replace("1 次版本发布 · 3 次推送", "1 次推送"));
+  });
+});
 
 test("release notes ignore empty Markdown templates and changelog footers without discarding descriptions or names", async () => {
   const repo = "owner/project";

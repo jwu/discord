@@ -1,5 +1,5 @@
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
-import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, defineEntry, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, configure, createRegistry, defineDoc, defineDocFamily, defineEntry, Harness, LiveDoc, type ConversationId, type SubmissionDraft, type SubmissionId, type SubmissionRecord, type Tx, UserEntry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { BotModelRefs } from "./bot_models.ts";
@@ -624,6 +624,96 @@ function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup
   return [body, other].filter(Boolean).join("\n\n") + footer;
 }
 
+const summaryStatuses = {
+  opened: { icon: "🆕", verb: "新建", statistic: "新建" },
+  reopened: { icon: "🔄", verb: "重新打开", statistic: "重新打开" },
+  closed: { icon: "❌", verb: "关闭", statistic: "关闭" },
+  completed: { icon: "✅", verb: "完成", statistic: "关闭" },
+  merged: { icon: "🟣", verb: "合并", statistic: "合并" },
+} as const;
+
+type SummaryStatus = typeof summaryStatuses[keyof typeof summaryStatuses];
+
+function eventSummaryStatus(event: ProjectEvent, isPR: boolean) {
+  switch (event.action) {
+    case "opened": return summaryStatuses.opened;
+    case "reopened": return summaryStatuses.reopened;
+    case "closed": return isPR ? (event.merged ? summaryStatuses.merged : summaryStatuses.closed) : summaryStatuses.completed;
+    case "merged": return isPR ? summaryStatuses.merged : undefined;
+  }
+}
+
+function correctSummaryFacts(content: string, input: string) {
+  let events: DigestEvent[];
+  try {
+    const payload: AnnouncementInput | DigestInput | null = JSON.parse(input);
+    if (!Array.isArray(payload?.newEvents)) return content;
+    events = "repository" in payload ? payload.newEvents.map((event) => ({ repo: payload.repository, event })) : payload.newEvents;
+  } catch {
+    return content;
+  }
+  const countsByRepo = new Map(events.map(({ repo }) => [repo.toLowerCase(), new Map<string, number>()]));
+  function count(repo: string, label: string) {
+    const counts = countsByRepo.get(repo.toLowerCase());
+    if (counts) counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+
+  const statusByUrl = new Map<string, { repo: string; type: "PR" | "Issue"; status: SummaryStatus; time: number; actor?: string }>();
+  for (const { repo, event } of events) {
+    if (event.type !== "PullRequestEvent" && event.type !== "IssuesEvent") continue;
+    const isPR = event.type === "PullRequestEvent";
+    const status = eventSummaryStatus(event, isPR);
+    if (!status) continue;
+    const time = Date.parse(event.at ?? "") || 0;
+    const previous = statusByUrl.get(event.url);
+    if (previous) {
+      // An opening cannot supersede a closing. Reopening must be strictly later.
+      if (status === summaryStatuses.opened) continue;
+      if (time < previous.time && (status === summaryStatuses.reopened || previous.status !== summaryStatuses.opened)) continue;
+      if (time === previous.time && (previous.status === summaryStatuses.merged
+        || (status === summaryStatuses.reopened && previous.status !== summaryStatuses.opened))) continue;
+    }
+    statusByUrl.set(event.url, { repo, type: isPR ? "PR" : "Issue", status, time, actor: event.actor });
+  }
+
+  const linkedStatusLine = /^([ \t]*(?:- )?)(?:(?:🆕|🔄|❌|✅|🟣)[ \t　]+)?(?:`[^`\r\n]+`[ \t　]+)?(?:已)?(?:新建|重新打开|合并|关闭|完成)(?:了)?[ \t　]+(\[(?:PR|Issue) #\d+[^\r\n]*?\]\((https:\/\/github\.com\/[^\s)#]+)\))/gm;
+  const corrected = content.replace(linkedStatusLine, (line, indent: string, link: string, url: string) => {
+    const fact = statusByUrl.get(url);
+    if (!fact) return line;
+    const actor = fact.actor && /^[a-z\d-]+(?:\[bot\])?$/i.test(fact.actor) ? `\`${fact.actor}\` ` : "";
+    return `${indent}${fact.status.icon} ${actor}${fact.status.verb} ${link}`;
+  });
+  for (const type of ["PR", "Issue"]) {
+    for (const fact of statusByUrl.values()) {
+      if (fact.type === type) count(fact.repo, `个 ${type} ${fact.status.statistic}`);
+    }
+  }
+  const commentsByUrl = new Map(events.flatMap(({ repo, event }) => event.commentTarget === "issue" ? [[event.url, repo.toLowerCase()]] : []));
+  const countedComments = new Set<string>();
+  // Only a comment-only Issue group heading counts. Individual comment lines do not.
+  for (const [, url, subject] of corrected.matchAll(/^[ \t]*\[Issue #\d+[^\n]*?\]\(((https:\/\/github\.com\/[^\s)#]+)#issuecomment-\d+)\)$/gm)) {
+    const repo = commentsByUrl.get(url);
+    if (!repo || statusByUrl.has(subject) || countedComments.has(subject)) continue;
+    countedComments.add(subject);
+    count(repo, "个 Issue 仅评论");
+  }
+  const otherSeen = new Set<string>();
+  for (const { repo, event } of events) {
+    const label = event.type === "PushEvent" ? "次推送" : event.type === "ReleaseEvent" && isReleaseAnnouncement(event.action) ? "次版本发布" : undefined;
+    const key = event.type === "PushEvent" ? event.id : event.url;
+    if (!label || otherSeen.has(key)) continue;
+    otherSeen.add(key);
+    count(repo, label);
+  }
+  return corrected.replace(/^## +([^\s]+)[ \t　]+(\S.*)$/gm, (line, repo: string, statistics: string) => {
+    const counts = countsByRepo.get(repo.toLowerCase());
+    if (!counts || !/(?:\d+\s*[个次条]|\b(?:PR|Issue)\b.*\d)/i.test(statistics)) return line;
+    const heading = `## ${repo}`;
+    if (!counts.size) return heading;
+    return `${heading}　${[...counts].map(([label, total]) => `${total} ${label}`).join(" · ")}`;
+  });
+}
+
 async function summaryText(tx: Tx, result: SubmissionRecord, purpose: ProjectPurpose, footer?: string) {
   if (result.status !== "done" || result.type === "continue") return null;
   const release = await tx.entry(ReleaseSummaryEntry, result.entry);
@@ -636,9 +726,17 @@ async function summaryText(tx: Tx, result: SubmissionRecord, purpose: ProjectPur
   const message = entry?.model?.[0];
   const response = message?.role === "assistant"
     ? message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim() : "";
-  const output = purpose === "announce" || purpose === "digest" ? readReleaseResponse(response) : undefined;
-  const content = readWrappedEvents(output) ?? response;
-  if (releaseGroups) return renderReleaseSummary(releaseGroups.data, content, footer ?? "", output);
+  const summary = purpose === "announce" || purpose === "digest";
+  const output = summary ? readReleaseResponse(response) : undefined;
+  const wrappedEvents = readWrappedEvents(output);
+  const modelContent = wrappedEvents ?? response;
+  const input = summary ? (releaseGroups ?? release ?? await tx.entry(UserEntry, result.entry))?.model?.[0] : undefined;
+  const content = input?.role === "user" && typeof input.content === "string"
+    ? correctSummaryFacts(modelContent, input.content) : modelContent;
+  if (releaseGroups) {
+    const releaseOutput = wrappedEvents === undefined ? output : { ...output, otherEvents: content };
+    return renderReleaseSummary(releaseGroups.data, content, footer ?? "", releaseOutput);
+  }
   if (!content) return null;
   if (release) return releaseMessage(release.data, content, footer ?? "");
   return footer === undefined ? content : discordText(content, discordMessageLimit - footer.length) + footer;
