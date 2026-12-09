@@ -676,13 +676,94 @@ function correctSummaryFacts(content: string, input: string) {
     statusByUrl.set(event.url, { repo, type: isPR ? "PR" : "Issue", status, time, actor: event.actor });
   }
 
-  const linkedStatusLine = /^([ \t]*(?:- )?)(?:(?:🆕|🔄|❌|✅|🟣)[ \t　]+)?(?:`[^`\r\n]+`[ \t　]+)?(?:已)?(?:新建|重新打开|合并|关闭|完成)(?:了)?[ \t　]+(\[(?:PR|Issue) #\d+[^\r\n]*?\]\((https:\/\/github\.com\/[^\s)#]+)\))/gm;
-  const corrected = content.replace(linkedStatusLine, (line, indent: string, link: string, url: string) => {
-    const fact = statusByUrl.get(url);
-    if (!fact) return line;
-    const actor = fact.actor && /^[a-z\d-]+(?:\[bot\])?$/i.test(fact.actor) ? `\`${fact.actor}\` ` : "";
-    return `${indent}${fact.status.icon} ${actor}${fact.status.verb} ${link}`;
-  });
+  const linkedStatusLine = /^([ \t]*(?:- )?)(?:(?:🆕|🔄|❌|✅|🟣)[ \t　]+)?(?:`[^`\r\n]+`[ \t　]+)?(?:已)?(?:新建|重新打开|合并|关闭|完成)(?:了)?[ \t　]+(\[(?:PR|Issue) #\d+[^\r\n]*?\]\((https:\/\/github\.com\/[^\s)#]+)\))([^\r\n]*(?:\r?\n[ \t]*　[^\r\n]*)?)/gm;
+  const clean = content.replace(/<!--[\s\S]*?-->/g, "");
+  const renderedPulls = new Set([...clean.matchAll(linkedStatusLine)]
+    .map(([, , , url]) => url).filter((url) => statusByUrl.get(url)?.type === "PR"));
+  // GitHub uses #issuecomment for both Issues and PRs. Match the comment ID within its repo.
+  const commentKey = (url: string) => url.toLowerCase()
+    .replace(/\/(?:issues|pull)\/(\d+)\/?(#(?:issuecomment-\d+|discussion_r\d+))?$/, (_, number: string, anchor?: string) =>
+      anchor ?? `/${number}`);
+  const comments = new Map<string, ProjectEvent>();
+  const commentsBySubject = new Map<string, ProjectEvent[]>();
+  for (const { event } of events) {
+    if (event.commentTarget !== "issue" && event.commentTarget !== "pull_request") continue;
+    comments.set(commentKey(event.url), event);
+    const subject = commentKey(event.url.split("#")[0]);
+    const entries = commentsBySubject.get(subject) ?? [];
+    if (!entries.some(({ url }) => url === event.url)) entries.push(event);
+    commentsBySubject.set(subject, entries);
+  }
+  function sourceComment(url: string) {
+    const key = commentKey(url);
+    const candidates = commentsBySubject.get(key);
+    return comments.get(key) ?? (candidates?.length === 1 ? candidates[0] : undefined);
+  }
+  const pullNotes = new Map<string, Map<string, string>>();
+  const commentLine = /^[ \t]*(?:[-*] )?(💬[ \t　]+(`[^`\r\n]+`)[ \t　]+评论(?:了)?[ \t　]+)\[(?:PR|Issue) #\d+[^\]\r\n]*\]\((https:\/\/github\.com\/[^\s)]+)\)(.*)$/;
+  const issueHeading = /^[ \t]*\[Issue #(\d+)([^\]\r\n]*)\]\((https:\/\/github\.com\/[^\s)]+)\)[ \t]*$/;
+  const grouped = clean.split(/(\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*|\r?\n(?=[ \t]*\[Issue #\d))/);
+  const headingKey = (url: string) => commentKey((sourceComment(url)?.url ?? url).split("#")[0]);
+  const headingCounts = new Map<string, number>();
+  for (let index = 0; index < grouped.length; index += 2) {
+    const heading = grouped[index].split(/\r?\n/, 1)[0].match(issueHeading);
+    if (heading) {
+      const key = headingKey(heading[3]);
+      headingCounts.set(key, (headingCounts.get(key) ?? 0) + 1);
+    }
+  }
+  const blocks: string[] = [];
+  for (let index = 0; index < grouped.length; index += 2) {
+    let movedComment = false;
+    const lines = grouped[index].split(/\r?\n/).flatMap((line) => {
+      const match = line.match(commentLine);
+      if (!match) return [line];
+      const [, prefix, author, url, text] = match;
+      const event = sourceComment(url);
+      if (event?.number === undefined) return [line];
+      const isPR = event.commentTarget === "pull_request";
+      const subject = event.url.split("#")[0];
+      if (isPR && renderedPulls.has(subject)) {
+        const notes = pullNotes.get(subject) ?? new Map<string, string>();
+        if (text.trim()) notes.set(event.url, `💬 ${author} [评论](${event.url})${text}`);
+        pullNotes.set(subject, notes);
+        movedComment = true;
+        return [];
+      }
+      const indent = isPR ? "" : line.slice(0, line.indexOf(prefix));
+      return [`${indent}${prefix}[${isPR ? "PR" : "Issue"} #${event.number}](${event.url})${text}`];
+    });
+    const heading = lines[0]?.match(issueHeading);
+    if (heading) {
+      const [, number, title, url] = heading;
+      const event = sourceComment(url);
+      const key = headingKey(url);
+      const copies = headingCounts.get(key) ?? 0;
+      const confirmedIssue = statusByUrl.get(url.split("#")[0])?.type === "Issue"
+        || commentsBySubject.get(key)?.[0]?.commentTarget === "issue";
+      const issueComment = event?.commentTarget === "pull_request"
+        ? lines.slice(1).map((line) => line.match(commentLine)?.[3]).filter((link) => link !== undefined)
+          .map(sourceComment).find((comment) => comment?.commentTarget === "issue" && String(comment.number) === number)
+        : event;
+      if ((event?.commentTarget === "pull_request" && !issueComment)
+        || (movedComment && lines.length === 1 && (copies > 1 || !confirmedIssue))) {
+        lines.shift();
+        headingCounts.set(key, copies - 1);
+      } else if (issueComment?.commentTarget === "issue" && issueComment.number !== undefined) {
+        lines[0] = `[Issue #${issueComment.number}${String(issueComment.number) === number ? title : ""}](${issueComment.url})`;
+      }
+    }
+    if (lines.length) blocks.push(lines.join("\n"), grouped[index + 1] ?? "");
+  }
+  const corrected = blocks.join("").trimEnd()
+    .replace(linkedStatusLine, (line, indent: string, link: string, url: string, tail: string) => {
+      const fact = statusByUrl.get(url);
+      if (!fact) return line;
+      const actor = fact.actor && /^[a-z\d-]+(?:\[bot\])?$/i.test(fact.actor) ? `\`${fact.actor}\` ` : "";
+      const notes = [...pullNotes.get(url)?.values() ?? []].map((note) => `\n${indent.endsWith("- ") ? indent.slice(0, -2) + "  " : indent}　${note}`).join("");
+      pullNotes.delete(url);
+      return `${indent}${fact.status.icon} ${actor}${fact.status.verb} ${link}${tail}${notes}`;
+    });
   for (const type of ["PR", "Issue"]) {
     for (const fact of statusByUrl.values()) {
       if (fact.type === type) count(fact.repo, `个 ${type} ${fact.status.statistic}`);

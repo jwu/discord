@@ -752,6 +752,71 @@ test("announcements pass explicit same-repo Issue links through event and REST P
   assert.deepEqual(sent, [output.replace("2 个 PR · 4 个 Issue", "1 个 PR 新建 · 1 个 PR 合并 · 3 个 Issue 新建 · 1 个 Issue 仅评论")]);
 });
 
+test("announcements move a mislabeled PR comment out of an empty Issue group", async () => {
+  const repo = "owner/project";
+  const base = `https://github.com/${repo}`;
+  const issue = `${base}/issues/259#issuecomment-10`;
+  const pull = `${base}/pull/276`;
+  const comment = `${pull}#issuecomment-11`;
+  const events: ProjectEvent[] = [
+    { id: "issue-comment", at: fetchedAt, action: "created", type: "IssueCommentEvent", number: 259, url: issue, commentTarget: "issue" },
+    { id: "merged", at: fetchedAt, type: "PullRequestEvent", action: "closed", merged: true, number: 276, actor: "jwu", url: pull },
+    { id: "pr-comment", at: fetchedAt, action: "created", type: "IssueCommentEvent", number: 276, url: comment, commentTarget: "pull_request" },
+  ];
+  const issueGroup = `[Issue #259：迁移旧场景](${issue})\n- 💬 \`jwu\` 评论 [Issue #259](${issue})：等待确认。`;
+  const pullLine = `- 🟣 \`jwu\` 合并 [PR #276 控制服务](${pull})\n  　新增灰盒窗口控制。`;
+  const output = [
+    `## ${repo}　1 个 PR · 2 个 Issue`, issueGroup,
+    `${pullLine}\n[Issue #259<!-- -->](${issue})\n- 💬 \`jwu\` 评论了 [Issue #276](${base}/issues/276#issuecomment-11)：人工验收通过并授权合入。`,
+  ].join("\n\n");
+  await withAgent(":memory:", [() => fauxAssistantMessage(output)], async (agent) => {
+    const sent: string[] = [];
+    const feed = openProjectFeed({
+      statePath: ":memory:", channelId: "channel", repos: [repo], summarize: agent.summarize,
+      announcementTypes: ["PullRequestEvent", "IssueCommentEvent"],
+      publish: async ({ content }) => { sent.push(content); },
+      onError: (_source, reason) => { assert.fail(reason); },
+    });
+    const signal = AbortSignal.timeout(5_000);
+    try {
+      await feed.tick({ fetchedAt, repositories: [{ repo, events: [] }] }, signal);
+      await feed.tick({ fetchedAt, repositories: [{ repo, events }] }, signal);
+    } finally {
+      feed.close();
+    }
+    assert.deepEqual(sent, [[
+      `## ${repo}　1 个 PR 合并 · 1 个 Issue 仅评论`, issueGroup,
+      `${pullLine}\n  　💬 \`jwu\` [评论](${comment})：人工验收通过并授权合入。`,
+    ].join("\n\n")]);
+  });
+
+  const review = `${pull}#discussion_r12`;
+  const otherIssue = `${base}/issues/260#issuecomment-13`;
+  const otherComment = `- 💬 \`jwu\` 评论 [Issue #260](${otherIssue})：待确认。`;
+  const issueHeading = `[Issue #259：迁移旧场景](${issue})`;
+  const reviewOutput = [
+    `## ${repo}　1 个 PR · 2 个 Issue`, pullLine,
+    `${issueHeading}\n- 💬 \`jwu\` 评论 [Issue #276](${base}/issues/276#discussion_r12)：通过。`,
+    `[Issue #260：另一项任务](${review})\n${otherComment}`,
+  ].join("\n\n");
+  await withAgent(":memory:", [() => fauxAssistantMessage(reviewOutput)], async (agent) => {
+    const batchId = "mislabeled-review-comment";
+    const summary = await agent.summarize({
+      repo, events: [
+        ...events.slice(0, 2),
+        { ...events[2], type: "PullRequestReviewCommentEvent", url: review },
+        { ...events[0], id: "other-issue-comment", number: 260, url: otherIssue },
+      ],
+      batchId, attempt: 0, requestId: summaryRequestId(batchId, 0), signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(summary, [
+      `## ${repo}　1 个 PR 合并 · 2 个 Issue 仅评论`,
+      `${pullLine}\n  　💬 \`jwu\` [评论](${review})：通过。`, issueHeading,
+      `[Issue #260：另一项任务](${otherIssue})\n${otherComment}`,
+    ].join("\n\n"));
+  });
+});
+
 test("release announcements prioritize local notes, preserve event facts on enrichment and replay the saved send", async () => {
   const repo = "owner/project";
   const token = "fake-release-credential";
