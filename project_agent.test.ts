@@ -933,7 +933,7 @@ test("English releases become a Chinese version range with up to three main item
         await feed.tick({ fetchedAt: new Date(now).toISOString(), repositories: [] }, signal);
         assert.equal(sent.length, 1);
         const { content } = sent[0];
-        assert.ok(content.startsWith(`## v0.14.0 ~ v0.14.1\n\n${overview}\n\n## 改动\n${items.map((item) => `- ${item}`).join("\n")}\n- 其他：统一了 Spaces 列表的机器间距。`));
+        assert.ok(content.startsWith(`## ${repo} v0.14.0 ~ v0.14.1\n\n${overview}\n\n## 改动\n${items.map((item) => `- ${item}`).join("\n")}\n- 其他：统一了 Spaces 列表的机器间距。`));
         assert.ok(content.includes(`<${latest.url}>`));
         assert.doesNotMatch(content, /新功能|Bug 修复|第四个/);
         assert.ok(!content.includes(first) && !content.includes(second) && !content.includes(latestNotes));
@@ -1157,8 +1157,8 @@ test("mixed announcements fit four releases with long titles and retry a blank P
 test("an unusable release summary can be retried and empty groups show only canonical release facts", async () => {
   const repo = "owner/project";
   const release = releaseEvent(repo, "with-notes", 1, { releaseBody: "Fix a crash on startup." });
-  const otherRepo = "owner/other";
-  const sparse = releaseEvent(otherRepo, "without-notes", 2, { tag: "v2" });
+  const otherRepo = "owner/other_project";
+  const sparse = releaseEvent(otherRepo, "without-notes", undefined, { tag: undefined, url: `https://github.com/${otherRepo}` });
   await withAgent(":memory:", [
     () => releaseModelResponse([{ index: 0, overview: "Fix a crash on startup. https://bad.invalid/test" }]),
     () => releaseModelResponse([
@@ -1170,8 +1170,8 @@ test("an unusable release summary can be retried and empty groups show only cano
       events: [{ repo, event: release }, { repo: otherRepo, event: sparse }], signal: AbortSignal.timeout(5_000) };
     assert.equal(await agent.summarizeDigest({ ...request, requestId: "announcement:unusable:0", attempt: 0 }), null);
     const result = await agent.summarizeDigest({ ...request, requestId: "announcement:unusable:1", attempt: 1 });
-    assert.equal(result, `## stable/v1\n\n- ${repo} stable/v1 发布（event-author） <${release.url}>\n\n` +
-      `## v2\n\n- ${otherRepo} v2 发布（event-author） <${sparse.url}>`);
+    assert.equal(result, `## ${repo} stable/v1\n\n- ${repo} stable/v1 发布（event-author） <${release.url}>\n\n` +
+      `## owner/other\\_project 发布\n\n- owner/other\\_project 发布（event-author） <${sparse.url}>`);
   });
 });
 
@@ -1195,10 +1195,10 @@ test("release digests keep the same version tag in different repositories separa
     assert.equal(await agent.summarizeDigest({ ...request, requestId: "announcement:two-repos:0", attempt: 0 }), null);
     const content = await agent.summarizeDigest({ ...request, requestId: "announcement:two-repos:1", attempt: 1 });
     assert.ok(content);
-    const blocks = content.split("## v1\n\n").slice(1);
-    assert.equal(blocks.length, 2);
-    assert.ok(blocks[0].includes(`## 新功能\n- 预览支持字幕。\n\n- ${repo} v1 发布（event-author） <${first.url}>`));
-    assert.ok(blocks[1].includes(`## Bug 修复\n- 修复启动崩溃。\n\n- ${other} v1 发布（event-author） <${second.url}>`));
+    const [firstBlock, secondBlock] = content.split(`\n\n## ${other} v1\n\n`);
+    assert.ok(firstBlock.startsWith(`## ${repo} v1\n\n`));
+    assert.ok(firstBlock.includes(`## 新功能\n- 预览支持字幕。\n\n- ${repo} v1 发布（event-author） <${first.url}>`));
+    assert.ok(secondBlock.includes(`## Bug 修复\n- 修复启动崩溃。\n\n- ${other} v1 发布（event-author） <${second.url}>`));
   });
 });
 
@@ -1413,7 +1413,7 @@ test("mixed summaries count pushes in their repository section and render releas
     const batchId = "mixed-release-push-count";
     const content = await agent.summarize({ repo, events: [release, push], batchId, attempt: 0, requestId: summaryRequestId(batchId, 0),
       signal: AbortSignal.timeout(5_000) });
-    assert.equal(content, `## v1\n\n- ${repo} v1 发布（event-author） <${release.url}>\n\n` + output.replace("1 次版本发布 · 3 次推送", "1 次推送"));
+    assert.equal(content, `## ${repo} v1\n\n- ${repo} v1 发布（event-author） <${release.url}>\n\n` + output.replace("1 次版本发布 · 3 次推送", "1 次推送"));
   });
 });
 

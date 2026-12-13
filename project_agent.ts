@@ -575,8 +575,8 @@ function renderReleaseSummary({ groups, hasOtherEvents }: { groups: ReleaseGroup
   const limit = discordMessageLimit - footer.length - otherReserve;
   const blocks = groups.map(({ repo, releases }, index) => {
     const tags = [...new Set(releases.flatMap(({ tag }) => tag ? [escapeReleaseMarkdown(tag)] : []))];
-    const range = tags.length > 1 ? `${tags[0]} ~ ${tags.at(-1)}` : tags[0] ?? `${repo} 发布`;
-    const header = `## ${range}`;
+    const range = tags.length > 1 ? `${tags[0]} ~ ${tags.at(-1)}` : tags[0] ?? "发布";
+    const header = `## ${escapeReleaseMarkdown(repo)} ${range}`;
     const sources = releases.map(({ label, attribution, url }) => `- ${label}${attribution} <${url}>`);
     return { header, sources, details: summaries.get(index) ?? [] };
   });
